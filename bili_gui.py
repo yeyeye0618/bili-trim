@@ -513,7 +513,7 @@ class App(object):
                 self.log("【%s】失敗：%s" % (name, e))
                 if isinstance(e, DEV.AdbError) and self.device is not None \
                         and self.device.wireless:
-                    self.log("    用 Wi-Fi 連著：手機螢幕鎖住之後，有些手機會停掉"
+                    self.log("    用 Wi-Fi 連著：手機螢幕鎖住之後，部分手機會停掉"
                              "無線偵錯。把螢幕打開，按「重新掃描手機」讓程式重新找到它；"
                              "還是不行就在手機上把無線偵錯關掉再打開。")
                 self.post(self.show_log)      # 失敗一定要讓人看到整段說明
@@ -1343,7 +1343,7 @@ class App(object):
 
     # ---- 區網上的手機：視窗開著的時候，背景一直用 mDNS 找 ----
 
-    NOT_LISTENING = ("手機在網路上，但無線偵錯沒有在聽。螢幕鎖過的話，有些手機"
+    NOT_LISTENING = ("手機在網路上，但無線偵錯沒有在聽。螢幕鎖過的話，部分手機"
                      "會悄悄停掉無線偵錯，畫面上卻還寫著開著、還顯示舊的埠號 —— "
                      "在手機上把無線偵錯關掉再打開。")
 
