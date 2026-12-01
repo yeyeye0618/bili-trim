@@ -3138,7 +3138,7 @@ class App(object):
         work_dir = self.stage_dir
 
         def work():
-            ok, failed = [], []
+            ok, failed, renew = [], [], []
             for n, it in enumerate(targets, 1):
                 self.log("電腦代下載（%d/%d）：%s"
                          % (n, len(targets), it.display_name))
@@ -3146,18 +3146,21 @@ class App(object):
                     r = ACC.accelerate(device, it, work_dir,
                                        progress=self._mk_progress(), log=self.log)
                     ok.append((it, r))
+                except ACC.ExpiredError as e:
+                    self.log("  還不能代下載：%s" % e)
+                    renew.append(it)
                 except ACC.AccelError as e:
                     self.log("  代下載失敗：%s" % e)
                     failed.append(it)
-            if ok:
+            if ok or renew:
                 try:
-                    ACC.open_app(device, ok[0][0].root.package)
+                    ACC.open_app(device, (ok[0][0] if ok else renew[0]).root.package)
                 except DEV.AdbError:
                     pass
-            return ok, failed
+            return ok, failed, renew
 
         def done(res):
-            ok, failed = res
+            ok, failed, renew = res
             self.progress(0.0, "")
             if ok:
                 size = sum(r["bytes"] for _, r in ok)
@@ -3166,7 +3169,11 @@ class App(object):
                          " B站：到「離線緩存 → 下載中」按繼續（或全部開始），App 會"
                          "直接判定下載完成。好了之後按「重新掃描手機」。"
                          % (len(ok), fmt_bytes(size), secs))
-            if failed:
+            if renew:
+                self.log("手機上已經打開 B站：%d 支要先在 App 的「下載中」按一下讓它"
+                         "繼續，App 會拿新的下載網址；看到開始下載就回來再按一次代下載。"
+                         % len(renew))
+            if failed or renew:
                 self.post(self.show_log)
 
         self.run_worker("電腦代下載", work, done)
