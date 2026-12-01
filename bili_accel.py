@@ -5,6 +5,8 @@
 
 1. 使用者在 App 裡按緩存。App 立刻把這支的下載網址、大小、md5 寫進
    <cid 目錄>/<type_tag>/index.json，網址大約兩小時後過期（deadline 參數）。
+   App 之後恢復下載會換新網址，但不會寫回 index.json；過期時要先把 index.json
+   移開，App 恢復下載才會重寫一份（見 renew_urls）。
 2. 這裡把 App 關掉（等於暫停下載），照 index.json 在電腦上下載同一份檔案，
    核對大小和 md5。
 3. 刪掉手機上下載到一半的暫存檔，把檔案推成 video.m4s / audio.m4s。
@@ -117,26 +119,46 @@ def parse_index(text):
     return out
 
 
+RESUME_HINT = ("在 App 的「離線緩存 → 下載中」按一下這支讓它繼續，"
+               "看到開始下載就可以回來再按一次代下載（不用暫停）。")
+
+
+class ExpiredError(AccelError):
+    """網址過期，已經請 App 重拿；使用者在 App 裡按繼續就好。"""
+
+
 def read_streams(device, item):
-    text = device.shell("cat %s/index.json" % item.quality_path, timeout=60)
+    q = item.quality_path
+    text = device.shell("cat %s/index.json" % q, timeout=60)
     if not text.strip() or "No such file" in text:
+        # 過期時我們會把舊的改名成 index.json.bak，等 App 寫新的
+        bak = device.shell("ls %s/index.json.bak" % q, timeout=30)
+        if bak.strip() and "No such file" not in bak:
+            raise ExpiredError("App 還沒拿新的下載網址。" + RESUME_HINT)
         raise AccelError("手機上還沒有 index.json —— 在 App 裡按緩存，"
                          "等它開始下載再回來。")
     return parse_index(text)
 
 
-def check_fresh(streams, now=None):
-    """網址快過期就丟錯。回傳還剩幾秒（看不出來就 None）。"""
+def url_left(streams, now=None):
+    """網址還剩幾秒過期（看不出來就 None）。"""
     now = time.time() if now is None else now
     ds = [s.deadline for s in streams if s.deadline]
-    if not ds:
-        return None
-    left = min(ds) - now
-    if left < MIN_URL_LIFE:
-        raise AccelError(
-            "這支的下載網址已經過期（App 大約兩小時換一次）。在 App 的「下載中」"
-            "按一下這支讓它繼續、看到開始下載就暫停，再回來按一次代下載。")
-    return left
+    return min(ds) - now if ds else None
+
+
+def renew_urls(device, item):
+    """
+    網址過期時，請 App 重拿一組。
+
+    App 恢復下載時會換新網址，但只放在自己讀得到的地方，不會寫回 index.json
+    （2026-12 實測：index.json 停在按緩存那時，App 照樣在下載）。
+    index.json 不見的話，App 恢復下載時就會重寫一份，檔案和 md5 跟原本相同，
+    已經下載的部分也接著用。所以先關 App，把舊的改名留著（不刪）。
+    """
+    q = item.quality_path
+    device.force_stop(item.root.package)
+    device.shell("mv -f %s/index.json %s/index.json.bak" % (q, q), timeout=30)
 
 
 # --------------------------------------------------------------------------- #
@@ -338,7 +360,11 @@ def accelerate(device, item, work_dir, progress=None, log=None):
     qdir = _check_path(item)
 
     streams = read_streams(device, item)
-    left = check_fresh(streams)
+    left = url_left(streams)
+    if left is not None and left < MIN_URL_LIFE:
+        renew_urls(device, item)
+        raise ExpiredError("下載網址已經過期（App 大約兩小時換一次），"
+                           "已經請 App 重拿一組。" + RESUME_HINT)
     total = sum(s.size for s in streams)
     log("  要下載：%s" % "、".join(
         "%s %s" % ("視訊" if s.kind == "video" else "音訊", _fmt(s.size))
@@ -399,6 +425,13 @@ def accelerate(device, item, work_dir, progress=None, log=None):
                 raise AccelError("手機上的 %s md5 不符（%s），App 會重新下載它。"
                                  % (s.name, got.get(r) or "讀不到"))
         log("  推到手機（%.0f 秒），手機上重算 md5 也相符。" % push_s)
+        # 推的時候 App 若被打開，會因為檔案還沒到而重新下載一份暫存檔
+        device.force_stop(package)
+        junk = device_leftovers(device, qdir)
+        if junk:
+            device.shell("rm -f %s" % " ".join(
+                "%s/%s" % (qdir, n) for n in junk), timeout=60)
+        device.shell("rm -f %s/index.json.bak" % qdir, timeout=30)
     finally:
         for s in streams:
             for p in (local_dir / s.name, local_dir / (s.name + ".part")):
