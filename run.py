@@ -18,6 +18,7 @@ ImportError 堆疊 —— 那個訊息對會寫程式的人都不一定好懂，
 比在黑底白字的視窗裡丟一行「找不到 adb」有用得多。
 """
 
+import multiprocessing
 import os
 import sys
 from pathlib import Path
@@ -203,6 +204,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # 量響度會開子行程；打包成 exe 之後子行程也是從這裡進來，要先交給它
+    multiprocessing.freeze_support()
     try:
         sys.exit(main())
     except KeyboardInterrupt:

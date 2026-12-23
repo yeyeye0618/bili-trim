@@ -23,7 +23,8 @@ bili_trim.py — 剪掉 B站 Android 緩存影片裡的工商片段，產物仍�
      發現比較小就判定下載不完整、去續傳，而 CDN URL 早就過期 → 永遠緩衝。
      所以移除 fragment 之後，尾端補一個 free box 把大小補回原值。
 
-    => 廣告是真的被移除（時間軸連續接起來），但**不會省到手機容量**。
+    => 廣告是真的被移除（時間軸連續接起來），檔案大小不變。補的那段寫回手機後
+       會變成檔案系統的空洞，不占空間（見 bili_space.py）。
 
 做法
 ----
@@ -1125,6 +1126,24 @@ def adb_push_cid(local, remote, q_name):
     print("  -> 兩個檔案都與本機一致")
 
 
+def adb_free_space(remote, q_name):
+    """讓尾端補的 0 不占手機空間。做不成不影響剪好的影片。"""
+    import bili_device as DEV
+    import bili_space as SPACE
+
+    class Target(object):
+        device_path = remote.rstrip("/")
+        quality_dir = q_name
+
+    try:
+        saved = SPACE.free(DEV.Device(adb_require_device()), Target(),
+                           known=("video.m4s", "audio.m4s"))
+    except RuntimeError as e:
+        print("省空間   : 沒做成 —— %s" % e)
+        return
+    print("省空間   : 手機少占 %s bytes" % human(saved))
+
+
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
@@ -1288,8 +1307,7 @@ def main():
     print("\n檔案大小 : video %s（原 %s）/ audio %s（原 %s）"
           % (human(len(v_new)), human(os.path.getsize(v_src)),
              human(len(a_new)), human(os.path.getsize(a_src))))
-    print("           兩者都與原檔相同 —— B站 App 不接受變小的檔案，"
-             "所以省不了容量")
+    print("           兩者都與原檔相同 —— B站 App 不接受變小的檔案")
 
     if args.preview_seams is not None:
         make_previews(v_new, a_new, v_src, a_src, snapped,
@@ -1311,6 +1329,7 @@ def main():
 
     if args.device:
         adb_push_cid(cid_dir, args.device, q_dir.name)
+        adb_free_space(args.device, q_dir.name)
         print("\n已寫回手機 %s" % args.device)
         print("原檔備份留在 %s" % backup)
         print("要還原手機上的版本，把備份推回去：")

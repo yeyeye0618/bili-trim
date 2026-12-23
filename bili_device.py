@@ -26,6 +26,7 @@ import unicodedata
 from pathlib import Path
 
 import bili_env as ENV
+import bili_tailnet as TAIL
 from bili_font import clean_text
 
 
@@ -574,10 +575,10 @@ def pair(addr, code, timeout=30):
     if ok:
         return
     if why == "code":
-        why = "配對碼不對，或手機上的配對視窗已經關了 —— 重新點一次「使用配對碼配對裝置」再試。"
+        why = "配對碼不對，或手機上的配對視窗關了。重新點一次「使用配對碼配對裝置」再試。"
     elif why == "reach":
-        why = ("連不到手機的配對埠。確認：IP:埠號是「使用配對碼配對裝置」那個視窗裡的"
-               "（不是無線偵錯主畫面那組）、視窗還開著、手機和電腦連同一個 Wi-Fi。")
+        why = ("連不到手機。要填「使用配對碼配對裝置」視窗裡的 IP 位址和通訊埠"
+               "（不是無線偵錯主畫面那組），而且視窗要開著。")
     else:
         why = "adb 說：%s" % why
     raise AdbError("配對失敗。" + why)
@@ -732,14 +733,14 @@ def connect(addr, timeout=20):
             and "unable" not in low):
         return addr
     if "authenticate" in low or "unauthorized" in low:
-        why = "這台電腦還沒跟手機配對 —— 先做上面的「配對」。"
+        why = "這台電腦還沒跟手機配對，先配對一次。"
     # Windows 上 adb 直接轉述系統訊息（中文）加 socket 錯誤碼：10061 拒絕、10060 逾時
     elif "refused" in low or "10061" in low:
-        why = ("手機拒絕連線。確認無線偵錯還開著，而且填的是「無線偵錯」主畫面上的"
-               "「IP 位址和通訊埠」（埠號跟配對用的不一樣，而且手機重開後會變）。")
+        why = ("通訊埠可能換了，看一下手機「無線偵錯」主畫面上的那組"
+               "（跟配對用的不一樣）。")
     elif (rc == -1 or "timed out" in low or "timeout" in low or "no route" in low
           or "10060" in low or "10065" in low or "10051" in low):
-        why = "等不到手機回應。手機和電腦要連同一個 Wi-Fi，而且手機螢幕上無線偵錯要開著。"
+        why = "手機沒有回應。確認連的是同一個網路，而且無線偵錯開著。"
     else:
         why = "adb 說：%s" % (out.splitlines()[-1] if out else "（沒有訊息）")
     raise AdbError("連線失敗。" + why)
@@ -930,16 +931,30 @@ def drop_duplicate_wifi(devs):
     return keep
 
 
-def host_reachable(host, timeout_ms=800):
-    """ping 一下。手機不在網路上就別花十幾秒掃它的埠。"""
-    flag = ["-n", "1", "-w", str(timeout_ms)] if os.name == "nt" \
-        else ["-c", "1", "-W", str(max(timeout_ms // 1000, 1))]
-    try:
-        r = subprocess.run(["ping"] + flag + [host], capture_output=True,
-                           timeout=timeout_ms / 1000.0 + 3, creationflags=_NO_WINDOW)
-        return r.returncode == 0
-    except Exception:
-        return False
+def ping_ms(host, patient=False):
+    """
+    ping 一下，回傳來回幾毫秒，沒回應是 None。手機不在網路上就別花十幾秒掃它的埠。
+    patient：走 VPN 的手機可能睡著了，第一個封包要等通道接起來，多給一次比較久的。
+    """
+    for wait in (800, 2500) if patient else (800,):
+        flag = ["-n", "1", "-w", str(wait)] if os.name == "nt" \
+            else ["-c", "1", "-W", str(max(wait // 1000, 1))]
+        try:
+            r = subprocess.run(["ping"] + flag + [host], capture_output=True,
+                               timeout=wait / 1000.0 + 3, creationflags=_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        # 「時間=12ms」「time<1ms」：不管哪種語言，等號或小於後面接數字和 ms。
+        # 閘道回「無法連線」時結束碼也是 0，但沒有這個數字
+        m = re.search(rb"[=<]\s*([0-9.]+)\s*ms", r.stdout)
+        if r.returncode == 0 and m:
+            return float(m.group(1))
+    return None
+
+
+def scan_timeout(ms):
+    """試埠號時每個埠等多久（秒）：區網 0.3 秒就夠，遠端照來回時間放寬。"""
+    return min(max(0.3, ms * 3 / 1000.0), 2.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -979,6 +994,7 @@ class CacheItem(object):
         self.duration_ms = e.get("total_time_milli") or 0
         self.total_bytes = e.get("total_bytes") or 0
         self.downloaded_bytes = e.get("downloaded_bytes")
+        self.used_bytes = None       # 在手機上實際占用多少，bili_space 掃描時填
         self.quality_dir = str(e.get("type_tag") or "").strip()
         self.quality_desc = (e.get("quality_pithy_description") or "").strip()
         self.media_type = e.get("media_type")
@@ -1054,8 +1070,9 @@ class Device(object):
     @property
     def label(self):
         if self.wireless:
-            where = "Wi-Fi %s" % host_of(self.serial) if _ADDR.match(self.serial) \
-                else "Wi-Fi"
+            host = host_of(self.serial) if _ADDR.match(self.serial) else ""
+            where = ("%s %s" % ("Tailscale" if TAIL.is_tailnet(host) else "Wi-Fi",
+                                host)).strip()
             return "%s（%s）" % (self.model, where) if self.model else where
         return "%s（%s）" % (self.serial, self.model) if self.model else self.serial
 
