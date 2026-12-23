@@ -16,6 +16,7 @@ resume position. Chinese-only UI and docs.*
 
 ```
 bili-trim.bat   原始碼版的入口：點兩下就開始（找 Python → run.py）；一般使用者用 Releases 的 exe
+build-exe.bat   一鍵建置：點兩下就裝好套件、做出 dist\bili-trim.exe
 run.py          入口：驗 Python 版本、補缺的套件，然後開視窗
 setup.py        命令列版的安裝，另外負責打包帶去別台電腦
 bili_gui.py     圖形介面（挑廣告、即時預覽、一鍵寫回手機）
@@ -217,6 +218,9 @@ python.org 版、conda…）。套件裝在哪一個就要用哪一個開，不�
 ```bash
 python setup.py --exe
 ```
+
+或直接點兩下 `build-exe.bat`：先把 requirements.txt 和 PyInstaller 裝進同一個 Python，再做 exe，
+做好會在檔案總管裡把 exe 選起來。
 
 用 PyInstaller 把 Python、介面套件、字型整個封成 `dist\bili-trim.exe`（約 40 MB），
 第一次會問要不要裝 PyInstaller。
