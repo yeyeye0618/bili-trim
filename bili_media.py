@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import threading
 import time
+from bisect import bisect_right
 
 import numpy as np
 
@@ -93,8 +94,12 @@ class FrameSource(object):
     這樣 texture 可以建一次用到底，不必隨影片換尺寸重建。
     """
 
-    def __init__(self, video_path, out_w=854, out_h=480):
+    def __init__(self, video_path, out_w=854, out_h=480, track=None):
         self.path = str(video_path)
+        # 已經解析好的 TRIM.Track：抓單張時只餵那一個 fragment，不必讓 ffmpeg
+        # 重開整支檔案（尤其剪過的檔案，它每次都會把所有 moof 掃一遍）
+        self.track = track
+        self._bounds = track.boundaries() if track is not None else []
         self.out_w = int(out_w)
         self.out_h = int(out_h)
         self.info = probe(self.path)
@@ -118,6 +123,40 @@ class FrameSource(object):
 
     def grab(self, t):
         """單張影格，回傳 uint8 的 ndarray（長度 = frame_bytes），失敗回 None。"""
+        end = self._bounds[-1] if self._bounds else 0
+        if end:                       # 正好在片尾沒有影格可解，拿最後幾格的
+            t = max(min(t, end - 3 / self.fps), 0.0)
+        frame = self._grab_fragment(t)
+        return frame if frame is not None else self._grab_file(t)
+
+    def _grab_fragment(self, t):
+        """只解 t 所在的那個 fragment（每個開頭都是關鍵影格）。抓不到就回 None。"""
+        if self.track is None or not 0 <= t < self._bounds[-1]:
+            return None
+        tr = self.track
+        i = bisect_right(self._bounds, t) - 1
+        off, size = tr.frags[i][:2]
+        a = [ENV.path("ffmpeg"), "-v", "error", "-f", "mp4", "-i", "pipe:0"]
+        if t > self._bounds[i]:
+            a += ["-ss", "%.3f" % (t - self._bounds[i])]
+        a += ["-frames:v", "1", "-vf", self._vf,
+              "-f", "rawvideo", "-pix_fmt", "rgba", "-"]
+        try:
+            p = _popen(a, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL)
+        except OSError:
+            return None
+        try:
+            out, _ = p.communicate(
+                tr.ftyp + tr.moov + tr.data[off:off + size], timeout=20)
+        except (subprocess.TimeoutExpired, OSError):
+            p.kill()
+            return None
+        if len(out) != self.frame_bytes:
+            return None
+        return np.frombuffer(out, dtype=np.uint8)
+
+    def _grab_file(self, t):
         p = _popen(self._args(t, frames=1), stdout=subprocess.PIPE,
                    stderr=subprocess.DEVNULL)
         try:

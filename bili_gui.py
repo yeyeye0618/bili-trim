@@ -3337,7 +3337,7 @@ class App(object):
             return False
 
         def work():
-            src, native = self._open_preview(st["q_dir"])
+            src, native = self._open_preview(st["q_dir"], st["vtrack"])
             return src, native or st["native"]
 
         def done(res):
@@ -4001,7 +4001,7 @@ class App(object):
                         sum(vt.fragment_seconds()) / len(vt.frags),
                         fmt_time(vt.duration_s())))
             self.log(self.describe_version(local, vt))
-            src, native = self._open_preview(q, log=True)
+            src, native = self._open_preview(q, vt, log=True)
             self.progress(1.0, "完成")
             return local, q, vt, src, native
 
@@ -4015,7 +4015,7 @@ class App(object):
         self._sessions.pop(item.device_path, None)
         self.run_worker("載入", work, done)
 
-    def _open_preview(self, q, log=False):
+    def _open_preview(self, q, vt, log=False):
         """（背景執行緒）開預覽用的解碼器。沒有 ffmpeg 就回 (None, (0, 0))。"""
         if not MED.have_ffmpeg():
             return None, (0, 0)
@@ -4026,7 +4026,7 @@ class App(object):
             self.log("畫面 %dx%d @ %.3g fps（%s），預覽用 %dx%d"
                      % (info["width"], info["height"], info["fps"],
                         info["codec"], tw, th))
-        return MED.FrameSource(q / "video.m4s", tw, th), native
+        return MED.FrameSource(q / "video.m4s", tw, th, vt), native
 
     def _install_loaded(self, item, local, q, vt, src, native, st):
         """載入（或接著剪）完成：把影片放上編輯區。st 是收起來的狀態，新載入的是 None。"""
@@ -4529,6 +4529,10 @@ class App(object):
     def toggle_play(self):
         if self.player is None:
             return
+        if self._drag is not None and self._drag["kind"] == "scrub":
+            # 正拖著播放位置：只決定放手之後要不要播
+            self._drag["resume"] = not self._drag["resume"]
+            return
         if self.player.playing:
             self.player.pause()
             dpg.set_item_label("btn_play", "播放")
@@ -4556,7 +4560,7 @@ class App(object):
             else:
                 self.player.pos = self.playhead
                 self.scrub.request(self.playhead)
-        self.request_redraw()
+        # 不用重畫時間軸：播放頭每一格畫面都會自己移到新位置（update_playhead）
 
     def nudge(self, dt):
         self.seek_to(self.playhead + dt)
@@ -5419,7 +5423,7 @@ class App(object):
                            parent=D)
 
         if self.vtrack is None:
-            self._set_desc("滾輪縮放 · 拖空白處或下面的捲軸左右移動（Shift+滾輪也行）· 拖刪除號的兩端調整範圍",
+            self._set_desc("滾輪縮放 · 拖上面的刻度找畫面 · 放大後拖格子左右移動（Shift+滾輪也行）",
                            "切點只能落在格線上（fragment 邊界，約每 5 秒一格）")
             dpg.draw_rectangle((0, yc), (W, yb), fill=LOOK.PAPER_2,
                                color=LOOK.PAPER_2, parent=D)
@@ -5491,11 +5495,10 @@ class App(object):
 
         # 播放頭：黑色細線，頂端一個小方塊壓在刻度帶底部。先畫它，
         # 「刪 xx s」的紙色底才蓋得過去，字不會被線劃過
-        x = self.t2x(self.playhead)
-        dpg.draw_rectangle((x - px(1), yc), (x + px(1), yf), fill=LOOK.INK,
-                           color=LOOK.INK, parent=D, tag="tl_playhead")
-        dpg.draw_rectangle((x - px(6), yc - px(8)), (x + px(6), yc),
-                           fill=LOOK.INK, color=LOOK.INK, parent=D,
+        line, head = self._playhead_rects()
+        dpg.draw_rectangle(*line, fill=LOOK.INK, color=LOOK.INK, parent=D,
+                           tag="tl_playhead")
+        dpg.draw_rectangle(*head, fill=LOOK.INK, color=LOOK.INK, parent=D,
                            tag="tl_playhead_head")
 
         for i, (a, b) in enumerate(snap):
@@ -5541,7 +5544,7 @@ class App(object):
         # 播放頭在整支裡的位置，方便知道現在看的是哪一段
         xp = crisp(self.playhead / full * W)
         dpg.draw_line((xp, y0 + px(2)), (xp, y1 - px(2)), color=LOOK.INK_2,
-                      thickness=1, parent=D)
+                      thickness=1, parent=D, tag="tl_scroll_head")
         hot = self._hover == ("scroll",) or (
             self._drag is not None and self._drag.get("kind") == "thumb")
         col = LOOK.INK_2 if hot else LOOK.INK_3
@@ -5573,13 +5576,14 @@ class App(object):
         self._grid_k = k
         snap_word = "外擴" if self.cfg["snap"] == "outer" else "內縮"
         if k == 1:
-            self._set_desc("一格＝一個 fragment＝%.3f 秒 · 滾輪縮放 · 拖空白處或捲軸左右移動"
+            self._set_desc("一格＝一個 fragment＝%.3f 秒 · 拖刻度找畫面 · 拖格子左右移動 · 滾輪縮放"
                            % avg_s,
                            "切點只能落在格線上 · %s吸附 · 音訊精切 ±23 ms"
                            % snap_word)
         else:
-            self._set_desc("一格＝%d 個 fragment（約 %.0f 秒）· 滾輪放大到一格一個"
-                           % (k, avg_s * k),
+            self._set_desc("一格＝%d 個 fragment（約 %.0f 秒）· 拖刻度找畫面%s · 滾輪縮放"
+                           % (k, avg_s * k, " · 拖格子左右移動"
+                              if self._scroll_thumb(W) else ""),
                            "切點只能落在 fragment 邊界 · 放大才看得到每一格 · "
                            "%s吸附 · 音訊精切 ±23 ms" % snap_word)
         start = lo - lo % k
@@ -5741,18 +5745,29 @@ class App(object):
         self.font(t, "num_s")
         return lx + tw + pad
 
+    def _playhead_rects(self):
+        """播放頭的線和頂端方塊：((左上, 右下), (左上, 右下))。能拖或正在拖時加粗。"""
+        x = self.t2x(self.playhead)
+        yc = self.y_cells
+        hot = self._hover == ("playhead",) or (
+            self._drag is not None and self._drag["kind"] == "scrub")
+        w, hw, hh = (px(2), px(8), px(11)) if hot else (px(1), px(6), px(8))
+        return (((x - w, yc), (x + w, self.y_foot)),
+                ((x - hw, yc - hh), (x + hw, yc)))
+
     def update_playhead(self):
         if dpg.does_item_exist("tl_playhead"):
-            x = self.t2x(self.playhead)
-            yc, yf = self.y_cells, self.y_foot
-            dpg.configure_item("tl_playhead", pmin=(x - px(1), yc),
-                               pmax=(x + px(1), yf))
-            dpg.configure_item("tl_playhead_head", pmin=(x - px(6), yc - px(8)),
-                               pmax=(x + px(6), yc))
+            for tag, (p0, p1) in zip(("tl_playhead", "tl_playhead_head"),
+                                     self._playhead_rects()):
+                dpg.configure_item(tag, pmin=p0, pmax=p1)
+        if dpg.does_item_exist("tl_scroll_head"):
+            x = crisp(self.playhead / max(self.duration, 1.0) * self.tl_w)
+            dpg.configure_item("tl_scroll_head", p1=(x, self.y_scroll + px(2)),
+                               p2=(x, self.y_scroll + self.TL_SCROLL - px(2)))
 
     def _tick_hover(self):
-        """滑到刪除號的兩端時把回鉤加粗變黑：那裡可以拖。"""
-        hover = None
+        """滑到刪除號的兩端、播放頭時加粗，游標換成水平調整：那裡可以左右拖。"""
+        hover = loc = None
         if self._drag is None and self.vtrack is not None:
             loc = self.tl_local()
             if loc is not None and self.y_cells <= loc[1] <= self.y_band:
@@ -5761,8 +5776,13 @@ class App(object):
                     hover = ("edge", idx, side)
                 elif kind == "empty" and self._quiet_hit(loc):
                     hover = ("quiet", self._quiet_hit(loc)[0])
+                elif self._on_playhead(loc[0]):
+                    hover = ("playhead",)
             elif loc is not None and self._loud_hit(loc):
                 hover = ("loud", self._loud_hit(loc)[0])
+            elif loc is not None and loc[1] < self.y_foot and \
+                    self._on_playhead(loc[0]):
+                hover = ("playhead",)
             elif loc is not None and loc[1] >= self.y_scroll:
                 thumb = self._scroll_thumb(self.tl_w)
                 if thumb is not None and thumb[0] <= loc[0] <= thumb[1]:
@@ -5770,8 +5790,28 @@ class App(object):
         if hover != self._hover:
             self._hover = hover
             self.request_redraw()
+        if self._drag is not None:
+            sideways = self._drag["kind"] in ("edge", "scrub")
+        else:                              # 整條刻度列按下去都能拖播放位置
+            sideways = loc is not None and (
+                loc[1] < self.y_cells
+                or hover is not None and hover[0] in ("edge", "playhead"))
+        DROP.resize_cursor(sideways)
 
     # ---- 滑鼠 ----
+
+    def _covered(self, mx, my):
+        """滑鼠底下是不是有對話框擋著（強制回應的視窗開著就整個擋住）。"""
+        for w in dpg.get_windows():
+            if dpg.get_item_type(w) != "mvAppItemType::mvWindowAppItem" or \
+                    dpg.get_item_alias(w) == "root" or not dpg.is_item_shown(w):
+                continue
+            c = dpg.get_item_configuration(w)
+            x, y = dpg.get_item_pos(w)
+            ww, wh = dpg.get_item_rect_size(w)
+            if c.get("modal") or (x <= mx <= x + ww and y <= my <= y + wh):
+                return True
+        return False
 
     def tl_local(self):
         """滑鼠在時間軸上的本地座標，不在上面就回 None。"""
@@ -5781,7 +5821,7 @@ class App(object):
         x0, y0 = dpg.get_item_rect_min("timeline")
         w, h = dpg.get_item_rect_size("timeline")
         lx, ly = mx - x0, my - y0
-        if -2 <= lx <= w + 2 and -2 <= ly <= h + 2:
+        if -2 <= lx <= w + 2 and -2 <= ly <= h + 2 and not self._covered(mx, my):
             return lx, ly
         return None
 
@@ -5798,13 +5838,42 @@ class App(object):
                 return "body", i, None
         return "empty", None, None
 
+    def _on_playhead(self, lx):
+        return abs(lx - self.t2x(self.playhead)) <= self.EDGE_GRAB
+
+    # Dear PyGui 在另一條執行緒呼叫滑鼠回呼。位置當場記下來，其餘丟回主執行緒做，
+    # 不然會跟每一格畫面的 tick_drag 同時改視窗範圍和播放器
     def on_mouse_down(self, sender, app_data):
-        if app_data[0] != 0 or self.vtrack is None:
-            return
+        loc = self.tl_local() if app_data == 0 else None
+        if loc is not None:
+            self.post(lambda: self._press(loc))
+
+    def on_mouse_release(self, sender, app_data):
+        if app_data == 0:
+            self.post(self._release)
+
+    def on_wheel(self, sender, app_data):
         loc = self.tl_local()
-        if loc is None:
+        if loc is not None:
+            shift = (dpg.is_key_down(dpg.mvKey_LShift)
+                     or dpg.is_key_down(dpg.mvKey_RShift))
+            self.post(lambda: self._wheel(loc[0], app_data, shift))
+
+    def _start_scrub(self, lx, off=0.0):
+        """開始拖播放位置。播放中先停下來，放手再接著播。"""
+        resume = self.player is not None and self.player.playing
+        if resume:
+            self.player.pause()
+        self._drag = {"kind": "scrub", "x0": lx, "off": off, "resume": resume,
+                      "moved": not off, "at": time.perf_counter()}
+
+    def _press(self, loc):
+        if self.vtrack is None:
             return
         lx, ly = loc
+        if ly < self.y_cells:
+            self._start_scrub(lx)                # 刻度列：播放位置馬上跳過來，可以接著拖
+            return
         if ly >= self.y_scroll:
             thumb = self._scroll_thumb(self.tl_w)
             if thumb is None:
@@ -5835,6 +5904,9 @@ class App(object):
         elif kind == "edge":
             # 吸附後的邊緣對應的是「使用者要求的那一段」，所以改的是 self.cuts
             self._drag = {"kind": "edge", "idx": idx, "side": side}
+        elif ly < self.y_foot and self._on_playhead(lx):
+            # 記住抓的位置跟線差多少，拖的時候線才不會先跳一下
+            self._start_scrub(lx, (lx - self.t2x(self.playhead)) or 1e-6)
         elif kind == "body":
             self._drag = {"kind": "body", "idx": idx, "t0": t,
                           "orig": list(self.cuts[idx])}
@@ -5842,7 +5914,7 @@ class App(object):
             self._drag = {"kind": "pan", "t0": t, "va": self.view_a,
                           "vb": self.view_b, "moved": False, "x0": lx}
 
-    def on_mouse_release(self, sender, app_data):
+    def _release(self):
         drag = self._drag
         self._drag = None
         if drag is None:
@@ -5851,6 +5923,11 @@ class App(object):
             if drag.get("list"):
                 self.show_list(drag["list"])
             self.seek_to(drag.get("seek", drag["t0"]))   # 只是點一下 -> 跳到那裡
+        elif drag["kind"] == "scrub":
+            if not drag["moved"]:
+                self.seek_to(self.x2t(drag["x0"]))
+            if drag["resume"] and self.player is not None:
+                self.player.play(self.playhead)
         elif drag["kind"] in ("edge", "body"):
             self.cuts.sort()
             self.refresh_cuts_ui()
@@ -5859,7 +5936,7 @@ class App(object):
         if self._drag is None:
             return
         if not dpg.is_mouse_button_down(dpg.mvMouseButton_Left):
-            self.on_mouse_release(None, [0])
+            self._release()
             return
         # 拖曳中只看水平位置：滑鼠跑出時間軸上下緣也繼續跟著走（以前一離開就停住）
         try:
@@ -5868,6 +5945,9 @@ class App(object):
             return
         t = self.x2t(lx)
         d = self._drag
+        if d["kind"] == "scrub":
+            self._drag_scrub(d, lx)
+            return
         if d["kind"] == "thumb":
             full = max(self.duration, 1.0)
             span = self.view_b - self.view_a
@@ -5877,12 +5957,15 @@ class App(object):
             self.request_redraw()
             return
         if d["kind"] == "pan":
-            if abs(lx - d["x0"]) > 3:
+            if abs(lx - d["x0"]) > px(3):
                 d["moved"] = True
-            if d["moved"]:
+            if d["moved"] and self._scroll_thumb(self.tl_w) is None:
+                # 整支都看得到，沒有東西可以平移：改成拖播放位置
+                self._start_scrub(lx)
+            elif d["moved"]:
                 span = d["vb"] - d["va"]
-                shift = d["t0"] - self.x2t(lx)
-                a = d["va"] + shift
+                # 從按下時的範圍算，不能用 x2t：它會跟著正在移動的視窗跑
+                a = d["va"] - (lx - d["x0"]) / max(self.tl_w, 1) * span
                 a = max(0.0, min(a, max(self.duration - span, 0.0)))
                 self.view_a, self.view_b = a, a + span
                 self.request_redraw()
@@ -5901,13 +5984,32 @@ class App(object):
             self.cuts[d["idx"]] = [a0 + shift, b0 + shift]
         self.request_redraw()
 
-    def on_wheel(self, sender, app_data):
-        loc = self.tl_local()
-        if loc is None or self.vtrack is None:
+    def _drag_scrub(self, d, lx):
+        """播放位置跟著滑鼠走；拖出時間軸左右緣，放大的範圍會自己往那邊捲。"""
+        now = time.perf_counter()
+        dt, d["at"] = min(now - d["at"], 0.1), now
+        if not d["moved"]:
+            if abs(lx - d["x0"]) <= px(3):
+                return
+            d["moved"] = True
+        over = min(lx, 0.0) + max(lx - self.tl_w, 0.0)
+        if over:
+            span = self.view_b - self.view_a
+            a = self.view_a + span * dt * max(-1.0, min(over / px(80), 1.0))
+            a = max(0.0, min(a, max(self.duration - span, 0.0)))
+            if a != self.view_a:
+                self.view_a, self.view_b = a, a + span
+                self.request_redraw()
+        t = self.x2t(max(0.0, min(lx - d["off"], self.tl_w)))
+        if t != d.get("t"):                      # 停住不動就不要一直重抓同一張
+            d["t"] = t
+            self.seek_to(t)
+
+    def _wheel(self, lx, app_data, shift):
+        if self.vtrack is None:
             return
-        lx, _ = loc
         span = self.view_b - self.view_a
-        if dpg.is_key_down(dpg.mvKey_LShift) or dpg.is_key_down(dpg.mvKey_RShift):
+        if shift:
             # Shift + 滾輪：左右移動，一格移看得到的範圍的 15%
             a = self.view_a + span * (-0.15 if app_data > 0 else 0.15)
             a = max(0.0, min(a, max(self.duration - span, 0.0)))
@@ -6011,6 +6113,7 @@ class App(object):
         frame = None
         if self.player is not None and self.player.playing:
             pos, frame = self.player.tick()
+            self.scrub.take()                    # 播放前才抓到的單張已經過期，丟掉
             self.playhead = pos
             if not self.player.playing:
                 dpg.set_item_label("btn_play", "播放")
@@ -6045,8 +6148,10 @@ class App(object):
         以前只在按下去的那一刻改字：播著的時候換一支影片，舊的播放器被關掉了，
         按鈕卻還寫著「暫停」，新的那支要按兩下字才對得上。
         """
-        want = "暫停" if (self.player is not None and self.player.playing) \
-            else "播放"
+        playing = self.player is not None and self.player.playing
+        if self._drag is not None and self._drag["kind"] == "scrub":
+            playing = self._drag["resume"]       # 拖的時候暫停一下，字不要跟著閃
+        want = "暫停" if playing else "播放"
         if dpg.does_item_exist("btn_play") and \
                 dpg.get_item_label("btn_play") != want:
             dpg.set_item_label("btn_play", want)
@@ -6874,7 +6979,9 @@ class App(object):
         self.build()
         self._fill_cuts_table()
         with dpg.handler_registry():
-            dpg.add_mouse_down_handler(callback=self.on_mouse_down)
+            # 用 click：mouse_down_handler 按住時每一格畫面都會再呼叫一次，
+            # 拖曳的起點會一直被重設（拖不動，放手還變成點一下）
+            dpg.add_mouse_click_handler(callback=self.on_mouse_down)
             dpg.add_mouse_release_handler(callback=self.on_mouse_release)
             dpg.add_mouse_wheel_handler(callback=self.on_wheel)
             dpg.add_key_press_handler(callback=self.on_key)

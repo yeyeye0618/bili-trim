@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-bili_drop.py — 讓檔案總管裡的檔案可以拖進視窗（只有 Windows）。
+bili_drop.py — 讓檔案總管裡的檔案可以拖進視窗，和換滑鼠游標（只有 Windows）。
 
 Dear PyGui 的拖放只在介面元件之間，收不到從檔案總管拖進來的檔案。
 這裡直接跟 Windows 要：對視窗呼叫 DragAcceptFiles，再把視窗的訊息處理
@@ -8,6 +8,8 @@ Dear PyGui 的拖放只在介面元件之間，收不到從檔案總管拖進來
 
 攔到的訊息是在主執行緒的 render_dearpygui_frame() 裡處理的，所以
 on_files 可以直接碰介面。
+
+Dear PyGui 也不能換滑鼠游標，所以 resize_cursor() 借同一個訊息處理函式做。
 """
 
 import ctypes
@@ -16,11 +18,36 @@ import os
 WM_DROPFILES = 0x0233
 WM_COPYDATA = 0x004A
 WM_COPYGLOBALDATA = 0x0049
+WM_SETCURSOR = 0x0020
+HTCLIENT = 1
+IDC_ARROW = 32512
+IDC_SIZEWE = 32644          # 滑鼠設定裡的「標準水平調整」，使用者換過配置也會跟著
 GWLP_WNDPROC = -4
 MSGFLT_ALLOW = 1
 
 # 換上去的回呼要一直活著：被回收的話 Windows 下一次呼叫就是當機
 _keep = []
+_resize = False             # 現在要不要顯示水平調整游標
+
+
+def _set_cursor(idc):
+    u32 = ctypes.windll.user32
+    u32.LoadCursorW.restype = ctypes.c_void_p
+    u32.LoadCursorW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    u32.SetCursor.argtypes = [ctypes.c_void_p]
+    u32.SetCursor(u32.LoadCursorW(None, idc))
+
+
+def resize_cursor(on):
+    """
+    （主執行緒，每一格畫面叫一次）True = 換成「標準水平調整」游標。
+    按住拖的時候 Windows 不送 WM_SETCURSOR，所以這裡也要自己設。
+    """
+    global _resize
+    if os.name != "nt" or not (on or _resize):
+        return
+    _resize = on
+    _set_cursor(IDC_SIZEWE if on else IDC_ARROW)
 
 
 def install(title, on_files):
@@ -54,6 +81,9 @@ def install(title, on_files):
     old = [None]
 
     def proc(h, msg, wp, lp):
+        if msg == WM_SETCURSOR and _resize and lp & 0xFFFF == HTCLIENT:
+            _set_cursor(IDC_SIZEWE)     # 不讓 Dear PyGui 換回箭頭
+            return 1
         if msg == WM_DROPFILES:
             files = []
             try:
