@@ -3553,7 +3553,7 @@ class App(object):
         if self.vtrack.trimmed or DEV.stage_state(self.local).get("history"):
             self._undo_button(A, W)
         vb, _ = self.media_sizes()
-        warn = ("寫入前一定會先存一份乾淨原檔到 %s。" % short_path(
+        warn = ("寫入前一定會先把手機上目前的檔案備份到 %s。" % short_path(
             self.cfg["backup_dir"], 1))
         if vb is not None:
             warn += ("剪掉的部分會在手機上釋放空間，"

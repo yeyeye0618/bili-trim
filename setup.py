@@ -693,7 +693,7 @@ def _no_roots(dev):
 
 def _pick_backup_dir(cur):
     if interactive() and not FLAGS.backup_dir:
-        say("寫回手機之前一定會先備份一份乾淨原檔，一支就是原檔大小"
+        say("寫回手機之前一定會先備份手機上目前的檔案，一支就是原檔大小"
             "（幾百 MB），所以挑個有空間的地方。")
     for attempt in range(3):
         if FLAGS.backup_dir:
