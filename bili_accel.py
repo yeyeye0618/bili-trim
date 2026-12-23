@@ -5,8 +5,10 @@
 
 1. 使用者在 App 裡按緩存。App 立刻把這支的下載網址、大小、md5 寫進
    <cid 目錄>/<type_tag>/index.json，網址大約兩小時後過期（deadline 參數）。
-   App 之後恢復下載會換新網址，但不會寫回 index.json；過期時要先把 index.json
-   移開，App 恢復下載才會重寫一份（見 renew_urls）。
+   App 之後續傳會換新網址，但只放在記憶體，不會寫回 index.json（2026-12 實測：
+   index.json 停在按緩存那時，App 照樣在下載）。所以網址過期時，這裡改向
+   B站 網頁版的 playurl 拿新網址，只挑檔名（例如 <cid>-1-30033.m4s）跟
+   index.json 一模一樣的那份 —— 同一個檔名就是同一個檔案，最後再用 md5 確認。
 2. 這裡把 App 關掉（等於暫停下載），照 index.json 在電腦上下載同一份檔案，
    核對大小和 md5。
 3. 刪掉手機上下載到一半的暫存檔，把檔案推成 video.m4s / audio.m4s。
@@ -37,8 +39,14 @@ import bili_env as ENV
 # App 自己下載用的 User-Agent。CDN 對這個網址不看 Cookie，看簽名參數。
 USER_AGENT = "Bilibili Freedoooooom/MarkII"
 
-# 網址剩不到這麼多秒就不下了：下載到一半過期只會白跑。
+# 網址剩不到這麼多秒就換新的：下載到一半過期只會白跑。
 MIN_URL_LIFE = 120
+
+# 網址過期時向這裡拿新的（一般投稿影片；不用登入）。
+PLAYURL_API = "https://api.bilibili.com/x/player/playurl"
+WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+WEB_REFERER = "https://www.bilibili.com/"
 
 STREAM_NAMES = {"video": "video.m4s", "audio": "audio.m4s"}
 
@@ -58,6 +66,10 @@ class Stream(object):
         self.urls = [u for u in urls if u]
         self.size = int(raw.get("size") or 0)
         self.md5 = (raw.get("md5") or "").lower()
+        # 從網頁版拿的新網址才有：有些鏡像不帶 Referer 會回 403
+        self.referer = None
+        # 網址路徑的檔名，例如 <cid>-1-30033.m4s；網址換了它也不會變
+        self.file_name = _url_file(self.urls[0]) if self.urls else ""
 
     @property
     def deadline(self):
@@ -119,46 +131,78 @@ def parse_index(text):
     return out
 
 
-RESUME_HINT = ("在 App 的「離線緩存 → 下載中」按一下這支讓它繼續，"
-               "看到開始下載就可以回來再按一次代下載（不用暫停）。")
-
-
-class ExpiredError(AccelError):
-    """網址過期，已經請 App 重拿；使用者在 App 裡按繼續就好。"""
-
-
 def read_streams(device, item):
-    q = item.quality_path
-    text = device.shell("cat %s/index.json" % q, timeout=60)
+    text = device.shell("cat %s/index.json" % item.quality_path, timeout=60)
     if not text.strip() or "No such file" in text:
-        # 過期時我們會把舊的改名成 index.json.bak，等 App 寫新的
-        bak = device.shell("ls %s/index.json.bak" % q, timeout=30)
-        if bak.strip() and "No such file" not in bak:
-            raise ExpiredError("App 還沒拿新的下載網址。" + RESUME_HINT)
         raise AccelError("手機上還沒有 index.json —— 在 App 裡按緩存，"
                          "等它開始下載再回來。")
     return parse_index(text)
 
 
-def url_left(streams, now=None):
+def _url_file(url):
+    return urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+
+
+def url_life(streams, now=None):
     """網址還剩幾秒過期（看不出來就 None）。"""
     now = time.time() if now is None else now
     ds = [s.deadline for s in streams if s.deadline]
-    return min(ds) - now if ds else None
+    return None if not ds else min(ds) - now
 
 
-def renew_urls(device, item):
-    """
-    網址過期時，請 App 重拿一組。
+def fetch_playurl(item, timeout=20):
+    """向 B站 網頁版要這支的 DASH 串流清單（dash 那一層的 dict）。"""
+    if item.entry.get("ep") or item.entry.get("season_id"):
+        raise AccelError("番劇的網址電腦還拿不到新的，這支只能讓 App 自己下載完。")
+    q = {"cid": item.cid, "qn": item.entry.get("video_quality") or 127,
+         "fnval": 4048, "fourk": 1}
+    if item.bvid:
+        q["bvid"] = item.bvid
+    elif item.avid:
+        q["avid"] = item.avid
+    else:
+        raise AccelError("entry.json 裡沒有影片編號，拿不到新網址。")
+    req = urllib.request.Request(
+        PLAYURL_API + "?" + urllib.parse.urlencode(q),
+        headers={"User-Agent": WEB_UA, "Referer": WEB_REFERER})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise AccelError("跟 B站 拿新網址失敗：%s" % e)
+    if data.get("code") != 0:
+        raise AccelError("B站 不給新網址：%s（代碼 %s）"
+                         % (data.get("message") or "沒有說明", data.get("code")))
+    dash = (data.get("data") or {}).get("dash")
+    if not dash:
+        raise AccelError("B站 回的不是 DASH 格式，拿不到同一份檔案。")
+    return dash
 
-    App 恢復下載時會換新網址，但只放在自己讀得到的地方，不會寫回 index.json
-    （2026-12 實測：index.json 停在按緩存那時，App 照樣在下載）。
-    index.json 不見的話，App 恢復下載時就會重寫一份，檔案和 md5 跟原本相同，
-    已經下載的部分也接著用。所以先關 App，把舊的改名留著（不刪）。
-    """
-    q = item.quality_path
-    device.force_stop(item.root.package)
-    device.shell("mv -f %s/index.json %s/index.json.bak" % (q, q), timeout=30)
+
+def refresh_urls(item, streams):
+    """把過期的網址換成新的；只認檔名跟 index.json 一樣的那份。"""
+    dash = fetch_playurl(item)
+    rows = list(dash.get("video") or []) + list(dash.get("audio") or [])
+    rows += list((dash.get("dolby") or {}).get("audio") or [])
+    flac = (dash.get("flac") or {}).get("audio")
+    if flac:
+        rows.append(flac)
+    fresh = {}
+    for row in rows:
+        urls = [row.get("base_url") or row.get("baseUrl") or ""] \
+            + list(row.get("backup_url") or row.get("backupUrl") or [])
+        urls = [u for u in urls if u]
+        if urls:
+            fresh.setdefault(_url_file(urls[0]), urls)
+    for s in streams:
+        urls = fresh.get(s.file_name)
+        if not urls:
+            raise AccelError(
+                "下載網址已經過期，B站 給電腦的新網址裡沒有同一份%s檔案（%s）。"
+                "大會員或要登入才能看的畫質電腦拿不到，這支只能讓 App 自己下載完。"
+                % ("視訊" if s.kind == "video" else "音訊", s.file_name))
+        s.urls = urls
+        s.referer = WEB_REFERER
 
 
 # --------------------------------------------------------------------------- #
@@ -214,14 +258,16 @@ def _aria2_download(exe, stream, dest, progress):
                          % (stream.name, proc.returncode, "\n  ".join(tail)))
 
 
-def _open(url, start, end, timeout=30):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": USER_AGENT, "Range": "bytes=%d-%d" % (start, end)})
+def _open(url, start, end, referer=None, timeout=30):
+    headers = {"User-Agent": USER_AGENT, "Range": "bytes=%d-%d" % (start, end)}
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
 def _py_download(stream, dest, progress, threads=8, piece=8 << 20):
-    """沒有 aria2 時的備案：標準庫，分段平行下載。"""
+    """標準庫分段平行下載：沒有 aria2 時的備案，也用在網頁版的網址。"""
     size = stream.size
     with open(str(dest), "wb") as f:
         f.truncate(size)
@@ -249,7 +295,7 @@ def _py_download(stream, dest, progress, threads=8, piece=8 << 20):
                     url = stream.urls[attempt % len(stream.urls)]
                     pos = start
                     try:
-                        with _open(url, pos, end) as r:
+                        with _open(url, pos, end, stream.referer) as r:
                             if r.status != 206:
                                 raise AccelError("伺服器不支援分段下載（HTTP %d）"
                                                  % r.status)
@@ -299,7 +345,11 @@ def download(stream, dest, progress=None, log=None):
         part.unlink()
     exe = ENV.find("aria2c")
     t0 = time.time()
-    if exe is not None:
+    if stream.referer:
+        # 網頁版的網址：有的鏡像不帶 Range 就拒絕、有的一次超過 32 MB 就拒絕，
+        # aria2 第一個請求不帶 Range，所以用內建的（每段 8 MB，都帶 Range）
+        _py_download(stream, part, progress, threads=16)
+    elif exe is not None:
         _aria2_download(exe, stream, part, progress)
     else:
         if log:
@@ -360,11 +410,11 @@ def accelerate(device, item, work_dir, progress=None, log=None):
     qdir = _check_path(item)
 
     streams = read_streams(device, item)
-    left = url_left(streams)
+    left = url_life(streams)
     if left is not None and left < MIN_URL_LIFE:
-        renew_urls(device, item)
-        raise ExpiredError("下載網址已經過期（App 大約兩小時換一次），"
-                           "已經請 App 重拿一組。" + RESUME_HINT)
+        log("  手機記的下載網址已經過期，改向 B站 拿同一份檔案的新網址。")
+        refresh_urls(item, streams)
+        left = url_life(streams)
     total = sum(s.size for s in streams)
     log("  要下載：%s" % "、".join(
         "%s %s" % ("視訊" if s.kind == "video" else "音訊", _fmt(s.size))
@@ -425,13 +475,6 @@ def accelerate(device, item, work_dir, progress=None, log=None):
                 raise AccelError("手機上的 %s md5 不符（%s），App 會重新下載它。"
                                  % (s.name, got.get(r) or "讀不到"))
         log("  推到手機（%.0f 秒），手機上重算 md5 也相符。" % push_s)
-        # 推的時候 App 若被打開，會因為檔案還沒到而重新下載一份暫存檔
-        device.force_stop(package)
-        junk = device_leftovers(device, qdir)
-        if junk:
-            device.shell("rm -f %s" % " ".join(
-                "%s/%s" % (qdir, n) for n in junk), timeout=60)
-        device.shell("rm -f %s/index.json.bak" % qdir, timeout=30)
     finally:
         for s in streams:
             for p in (local_dir / s.name, local_dir / (s.name + ".part")):
