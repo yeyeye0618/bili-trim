@@ -233,6 +233,7 @@ class Player(object):
         self.segments = [(0.0, src.info["duration"] or 0.0)]
         self.volume = 70
         self.muted = False
+        self.audio_filter = None     # ffplay 的 -af（試聽調整後的音量）
         self.audio_offset = 0.0      # 正值 = 聲音晚一點開始
         self.audio_error = None
 
@@ -366,8 +367,9 @@ class Player(object):
                 [ENV.path("ffplay"), "-nodisp", "-autoexit",
                  "-loglevel", "error",
                  "-volume", str(int(self.volume)),
-                 "-ss", "%.3f" % max(at, 0), "-t", "%.3f" % max(b - t, 0.1),
-                 "-i", self.audio_path],
+                 "-ss", "%.3f" % max(at, 0), "-t", "%.3f" % max(b - t, 0.1)]
+                + (["-af", self.audio_filter] if self.audio_filter else [])
+                + ["-i", self.audio_path],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 stdin=subprocess.DEVNULL)
             threading.Thread(target=self._audio_watch,

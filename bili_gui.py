@@ -14,7 +14,8 @@ bili_gui.py — B站 緩存去工商：圖形介面。
      音訊可以精切（約 23 ms），所以音畫不會飄。
   2. 檔案不能比原本小，不然 B站 會以為沒下載完、跑去續傳過期的網址，
      結果就是永遠卡在「正在緩衝」。所以剪掉的位元組會用 free box 補回去
-     —— 廣告真的消失了，但手機容量不會變少。
+     —— 廣告真的消失了，檔案大小不變；補的那段寫回手機後再變成空洞，不占空間
+     （見 bili_space.py）。
   3. 不能用 ffmpeg 重新封裝，連「完全不剪」的重封裝都會被 App 拒絕。
 
 備份是強制的，而且是一個檔案（.bilibak），檔名就是影片標題。
@@ -22,6 +23,7 @@ bili_gui.py — B站 緩存去工商：圖形介面。
 
 import ctypes
 import json
+import multiprocessing
 import os
 import queue
 import re
@@ -45,10 +47,14 @@ import bili_env as ENV
 import bili_drop as DROP
 import bili_filedlg as FD
 import bili_font as BF
+import bili_gain as GAIN
 import bili_look as LOOK
 import bili_media as MED
+import bili_guide as GUIDE
 import bili_mdns as MDNS
+import bili_tailnet as TAIL
 import bili_qr as QR
+import bili_space as SPACE
 import bili_trim as TRIM
 
 for _s in (sys.stdout, sys.stderr):
@@ -83,6 +89,10 @@ ICON_PATH = Path(getattr(sys, "_MEIPASS", HERE)) / "assets" / "bili-trim.ico"
 SCALE = 1.0          # 螢幕的 DPI 縮放，由系統決定
 UI_SCALE = 1.0       # 使用者自己調的字級倍率（設定選單裡的「介面字級」）
 
+# 音量的目標響度（LUFS）可以調的範圍；一級 1.5 dB，跟 AAC 能調的最小單位一樣
+GAIN_MIN, GAIN_MAX, GAIN_STEP = -36.0, -12.0, 1.5
+GAIN_START = -18.0       # 還沒估出這支的響度就按 − / +：從這裡開始
+
 BASE_FONT_PT = CFG.DEFAULT_FONT_PT
 FONT_SIZES = (("小", 14), ("標準", 17), ("大", 20),
               ("特大", 23), ("超大", 27))
@@ -100,6 +110,12 @@ def font_label_of(pt):
         if size == pt:
             return name
     return "標準"
+
+
+def gain_text(g):
+    """歷史紀錄和備份裡記的音量變更，寫成一句。"""
+    text = "音量 %.1f → %.1f LUFS" % (g["from"], g["to"])
+    return text + ("（另外加大 %d 段）" % g["parts"] if g.get("parts") else "")
 
 
 def set_taskbar_identity():
@@ -351,7 +367,16 @@ class App(object):
         self._hover = None
         self._foot_text = ""
         self._prefer_serial = None
+        # Wi-Fi 視窗：在跑的動作（_wifi_tok 換了就是取消了）、清單上哪一列、
+        # 正在問要不要清除哪一支、QR 有沒有展開
+        self._usb_shown = ""        # USB 視窗現在寫的是哪種狀況
         self._wifi_busy = False
+        self._wifi_tok = None
+        self._wifi_row = None
+        self._wifi_ask = None
+        self._wifi_qr_open = True
+        self._wifi_phones_list = None   # None = 還在找第一輪
+        self._wifi_phones_sig = None
         self._grid_k = 1
         self._native = (0, 0)
         self._adb_label = "adb 檢查中…"
@@ -363,6 +388,10 @@ class App(object):
         self._watch_t = 0.0
         self._watching = False
         self._watch_ready = None
+        self._watch_miss = 0        # 用著的手機連續幾次沒看到
+        self._lost = False          # 用著的手機斷線了（self.device 還留著，等它回來）
+        self._bare = None           # 連上了、但裡面沒有 B站 影片的手機
+        self._scanning = False
         # 手機用 USB 接著、但還不能用的原因："off" 還沒開 USB 偵錯；
         # "waiting" 手機在問「允許 USB 偵錯嗎？」；None 沒這回事
         self._usb_state = None
@@ -393,6 +422,19 @@ class App(object):
         # 只放在記憶體裡，關掉程式就沒了。key 是手機上的路徑。
         self._sessions = {}
         self._loaded_key = None
+        self._written = False      # 剪過並寫回手機了：畫面上這份時間軸已經過期
+        self._space = {}           # 裝置路徑 -> 還能省多少；None = 正在查
+        # 代下載：裝置路徑 -> (狀態, 進度 0~1 或 None)；清單列照它畫
+        self._accel = {}
+        self._accel_rows = {}      # 裝置路徑 -> 清單列上的 (字, 底線, 進度線, 寬)
+        # 這支的音量調整（見「音量」那一段）；None = 還沒量
+        self._gain = None
+        self._meter = None         # 背景量響度的 GAIN.Meter，第一次用到才開
+        self._loud_memo = (None, [])
+        self._list_mode = "cuts"   # 時間軸下面的清單在顯示什麼，見 show_list
+        self._quiet_btns = []      # 小聲段落清單裡的按鈕：[(item, 能不能按)]
+        self._loud_hits = []       # 時間軸上「最大聲／最小聲」文字的範圍，點了會跳過去
+        self._gain_due = 0.0       # 播放中改了音量：到這個時間就從原地重播
         self.mark_in = None
         self.mark_out = None
 
@@ -514,12 +556,12 @@ class App(object):
                 self.log("【%s】失敗：%s" % (name, e))
                 if isinstance(e, DEV.AdbError) and self.device is not None \
                         and self.device.wireless:
-                    self.log("    用 Wi-Fi 連著：手機螢幕鎖住之後，部分手機會停掉"
-                             "無線偵錯。把螢幕打開，按「重新掃描手機」讓程式重新找到它；"
-                             "還是不行就在手機上把無線偵錯關掉再打開。")
+                    self.log("    先打開手機螢幕，按「重新掃描手機」。還是不行，"
+                             "就在手機上把無線偵錯關掉再打開。")
                 self.post(self.show_log)      # 失敗一定要讓人看到整段說明
                 if not isinstance(e, (DEV.AdbError, BK.BackupError,
-                                      MED.MediaError, ValueError)):
+                                      MED.MediaError, GAIN.GainError,
+                                      ValueError)):
                     self.log(tb)
                 self.progress(0.0, "")
             else:
@@ -802,7 +844,7 @@ class App(object):
                            parent="chip_dot")
         s = px(7)
         x0, y0 = px(12) - s / 2.0, h / 2.0 - s / 2.0
-        on = self.device is not None
+        on = self.phone_ready() or (self.device is None and self._bare is not None)
         dpg.draw_rectangle((x0, y0), (x0 + s, y0 + s),
                            fill=LOOK.OK if on else LOOK.PAPER_2,
                            color=LOOK.OK if on else LOOK.INK_2,
@@ -816,14 +858,19 @@ class App(object):
                 label = {"off": "手機還沒開 USB 偵錯",
                          "waiting": "等手機按「允許」",
                          "driver": "Windows 還少一個設定",
-                         "nodriver": "缺手機的驅動程式"}.get(self._usb_state,
-                                                         "沒有連線的手機")
-            elif dev.wireless:
+                         "nodriver": "缺手機的驅動程式"}.get(self._usb_state)
+                if label is None:
+                    dev = self._bare
+                    label = "沒有連線的手機"
+            if dev is not None and dev.wireless:
                 label = dev.label.replace("（", " · ").rstrip("）")
-            else:
+            elif dev is not None:
                 label = ("%s · %s" % (dev.model, dev.serial) if dev.model
                          else dev.serial)
+            if self._lost:
+                label = "已斷線 · %s" % (dev.model or dev.serial)
             dpg.set_item_label("chip_dev", label)
+        dev = self.device
         if dpg.does_item_exist("roots_label"):
             if self.roots:
                 dpg.set_value("roots_label", "%s · %d 支" % (
@@ -837,19 +884,78 @@ class App(object):
                 dpg.add_menu_item(label=d.label, parent="pop_dev_list",
                                   check=True, default_value=d is dev,
                                   user_data=n, callback=self.on_device_pick)
-            if not self.devices:
-                self.font(dpg.add_text("adb 看不到裝置。接上 USB、開啟「USB 偵錯」，"
-                                       "並在手機上允許這台電腦；沒有線的話用下面的"
-                                       "「用 Wi-Fi 連線」。",
-                                       parent="pop_dev_list", wrap=px(300),
-                                       color=LOOK.INK_2), "small")
             if dev is not None and dev.wireless:
-                dpg.add_menu_item(label="中斷這支的 Wi-Fi 連線",
+                dpg.add_menu_item(label="中斷 Wi-Fi 連線",
                                   parent="pop_dev_list",
                                   callback=self.disconnect_wifi)
-                dpg.add_menu_item(label="清除這支的配對",
+                dpg.add_menu_item(label="清除配對…",
                                   parent="pop_dev_list",
                                   callback=self.forget_wifi_device)
+            if self.devices or dev is not None:
+                dpg.add_separator(parent="pop_dev_list")
+
+    # ---- 左欄最上面的連線狀態：還沒連上、斷線的時候，寫現在怎麼了、給下一步的按鈕 ----
+
+    def phone_ready(self):
+        """有手機，而且現在連得到。斷線的時候 self.device 還留著（標好的區間要接得回去）。"""
+        return self.device is not None and not self._lost
+
+    def _conn_notice(self):
+        """(標題, 說明, [(按鈕, 主題, callback)])；連線正常、清單有東西就回 None。"""
+        wifi = ("用 Wi-Fi 連線…", "outline", self.show_wifi_window)
+        if self._scanning:
+            return None if self.items else ("正在找手機和影片…", "", [])
+        if self._lost:
+            return ("手機斷線了", "標好的區段都還在，接回手機就能繼續。", [wifi])
+        if self.device is not None:
+            if self.items:
+                return None
+            return ("手機上沒有快取影片",
+                    "先在 B站 App 裡下載，再重新掃描。", [])
+        see = self.show_usb_window
+        if self._usb_state == "off":
+            return ("手機還沒開 USB 偵錯", "", [("看怎麼開…", "outline", see), wifi])
+        if self._usb_state == "waiting":
+            return ("在手機上按「允許」", "按了會自動繼續。",
+                    [("手機上沒看到…", "outline", see)])
+        if self._usb_state == "driver":
+            return ("Windows 還少一個設定", "", [("補上設定…", "outline", see)])
+        if self._usb_state == "nodriver":
+            return ("缺手機的驅動程式", "", [("看怎麼裝…", "outline", see), wifi])
+        if self._bare is not None:
+            return ("手機上沒有 B站 的影片",
+                    "先在 B站 App 裡下載，再重新掃描。", [])
+        return ("還沒連上手機", "用 USB 接上會自動讀取，也可以用 Wi-Fi。",
+                [("USB 怎麼接…", "outline", see), wifi])
+
+    def _paint_conn(self):
+        if not dpg.does_item_exist("conn_box"):
+            return
+        dpg.delete_item("conn_box", children_only=True)
+        got = self._conn_notice()
+        if got is None:
+            dpg.configure_item("conn_box", show=False)
+            return
+        title, text, buttons = got
+        W, x = px(LIB_W), px(16)
+        w, y = W - px(32), px(14)
+        for role, body, col in (("strong", title, LOOK.INK), ("small", text, LOOK.INK_2)):
+            for line in self.wrap(body, role, w, 4) if body else ():
+                self.font(dpg.add_text(line, parent="conn_box", pos=(x, y), color=col), role)
+                y += px(LOOK.SIZES["body" if role == "strong" else "small"]) + px(5)
+        y += px(7)
+        for n, (label, theme, cb) in enumerate(buttons):
+            b = dpg.add_button(label=label, tag="conn_btn_%d" % n, parent="conn_box",
+                               pos=(x, y), width=w, height=px(36),
+                               enabled=not self.busy, callback=lambda s, a, u: u(),
+                               user_data=cb)
+            self.theme(b, theme)
+            y += px(36) + px(8)
+        y += px(6)
+        if self.items:
+            self.hrule(LOOK.PAPER_3, 1, width=W, parent="conn_box", track=False,
+                       pos=(0, y))
+        dpg.configure_item("conn_box", show=True, height=y + 1)
 
     def _build_popups(self):
         """頂列的四個選單。點一下就開，不是右鍵。"""
@@ -859,11 +965,10 @@ class App(object):
         with dpg.popup("chip_dev", mousebutton=left, tag="pop_dev",
                        min_size=(px(280), px(20)), max_size=(px(460), px(900))):
             dpg.add_group(tag="pop_dev_list")
-            dpg.add_separator()
-            dpg.add_menu_item(label="重新掃描裝置與快取",
-                              callback=lambda: self.refresh_all())
             dpg.add_menu_item(label="用 Wi-Fi 連線…",
-                              callback=self.show_wifi_window)
+                              callback=lambda: self.show_wifi_window())
+            dpg.add_menu_item(label="重新掃描手機",
+                              callback=lambda: self.refresh_all())
         with dpg.popup("bar_backup", mousebutton=left, tag="pop_backup",
                        min_size=(px(280), px(20))):
             self.font(dpg.add_text("", tag="backup_dir_label", wrap=px(320),
@@ -930,6 +1035,9 @@ class App(object):
             self.theme(f, "search")
             dpg.add_spacer(height=px(10))
             self.hrule(LOOK.PAPER_3, 1, width=W)
+            with dpg.child_window(tag="conn_box", border=False, width=W, height=px(80),
+                                  no_scrollbar=True, show=False):
+                pass
             with dpg.child_window(tag="lib_list", border=False,
                                   height=-(px(58) + 1)):
                 pass
@@ -1182,76 +1290,72 @@ class App(object):
     def _build_wifi_window(self):
         W = px(780)
 
-        def section(title, note=None):
-            dpg.add_spacer(height=px(6))
-            self.font(dpg.add_text(title), "strong")
-            if note:
-                self.font(dpg.add_text(note, wrap=W, color=LOOK.INK_2), "small")
+        def note(text, role="small", **kw):
+            return self.font(dpg.add_text(text, wrap=W, color=LOOK.INK_2, **kw), role)
 
-        self.font(dpg.add_text(
-            "不用接線，改走 Wi-Fi。手機要 Android 11 以上、跟電腦連同一個網路（電腦用"
-            "網路線也行），手機上打開：開發人員選項 →「無線偵錯」。手機螢幕要亮著。",
-            wrap=W), "body")
+        note("手機要 Android 11 以上，跟電腦連同一個網路，並打開「無線偵錯」。", "body")
+        with dpg.collapsing_header(label="怎麼打開「無線偵錯」？", tag="wifi_howto"):
+            self._brand_combo("wifi_brand")
+            self.font(dpg.add_text("", tag="wifi_steps", wrap=W), "body")
+            note(GUIDE.FIND % "無線偵錯")
 
-        # ---- 區網上的手機（視窗開著就一直在找） ----
+        # ---- 找到的手機（視窗開著就一直在找） ----
         dpg.add_spacer(height=px(6))
-        with dpg.group(horizontal=True):
-            self.font(dpg.add_text("區網上的手機"), "strong")
-            with dpg.group() as g:
-                self.theme(g, "tight")
-                dpg.add_spacer(height=px(2))
-                self.font(dpg.add_text("", tag="wifi_live", color=LOOK.INK_2), "small")
-            with dpg.group() as g:
-                self.theme(g, "tight")
-                dpg.add_spacer(height=px(8))
+        self.font(dpg.add_text("找到的手機"), "strong")
+        with dpg.child_window(tag="wifi_phones", width=W, height=px(30), border=False,
+                              no_scrollbar=True):
+            pass
+        self.theme("wifi_phones", "pane")
+        dpg.add_spacer(height=px(2))
+        with dpg.group(horizontal=True, tag="wifi_status_row", show=False):
+            b = dpg.add_button(label="取消", tag="btn_wifi_cancel", width=px(80),
+                               show=False, callback=self._wifi_cancel)
+            self.theme(b, "ghost")
+            with dpg.group():
+                self.font(dpg.add_text("", tag="wifi_status", wrap=W - px(100),
+                                       color=LOOK.INK_2), "small")
                 p_ = dpg.add_progress_bar(tag="wifi_prog", width=px(200),
                                           height=px(10), show=False)
                 self.theme(p_, "progress")
-        dpg.add_group(tag="wifi_phones")
-        self.font(dpg.add_text("", tag="wifi_status", wrap=W,
-                               color=LOOK.INK_2), "small")
 
-        # ---- 第一次：掃 QR 配對 ----
-        section("第一次用：配對")
-        with dpg.group(horizontal=True):
-            side = self.QR_MODULES * self._qr_cell()
-            dpg.add_drawlist(width=side, height=side, tag="wifi_qr")
-            with dpg.group():
-                tw = W - side - px(24)
-                self.font(dpg.add_text(
-                    "手機上：「無線偵錯」→「使用 QR 圖碼配對裝置」，掃左邊這張。"
-                    "掃完電腦會自己配對、連上，什麼都不用打。配對只要做一次，"
-                    "之後打開這個視窗，手機會出現在上面的清單。", wrap=tw), "body")
-                dpg.add_spacer(height=px(6))
-                self.font(dpg.add_text("", tag="wifi_qr_state", wrap=tw,
-                                       color=LOOK.INK_2), "small")
-                dpg.add_spacer(height=px(6))
-                dpg.add_button(label="換一張", width=px(110), callback=self._qr_new)
-                dpg.add_spacer(height=px(6))
-                self.font(dpg.add_text(
-                    "手機沒有 QR 選項的話：點「使用配對碼配對裝置」，手機會出現在"
-                    "上面的清單裡，填 6 位數配對碼就好。", wrap=tw, color=LOOK.INK_2),
-                    "small")
-
-        # ---- 都不行才用：手動 ----
+        # ---- 掃 QR 配對：配對過手機的人平常用不到，收成一顆按鈕 ----
         dpg.add_spacer(height=px(6))
-        with dpg.collapsing_header(label="清單裡一直沒有手機？手動輸入", default_open=False):
-            self.font(dpg.add_text(
-                "有些網路（學校、公司）會擋手機的廣播，清單就會是空的。改用手機"
-                "「無線偵錯」畫面上寫的 IP 位址。", wrap=W, color=LOOK.INK_2), "small")
-            section("只知道手機的 IP",
-                    "填「無線偵錯」畫面上的 IP（冒號前面那段），程式會幫你試出埠號（約 3 秒）。")
-            with dpg.group(horizontal=True):
-                t = dpg.add_input_text(tag="wifi_ip", width=px(270), hint="192.168.1.23",
-                                       on_enter=True, callback=self.wifi_find_ip)
-                self.font(t, "num")
-                dpg.add_button(label="找埠號", tag="btn_wifi_ip", width=px(110),
-                               callback=self.wifi_find_ip)
-            dpg.add_group(tag="wifi_results")
+        b = dpg.add_button(label="配對新手機", tag="btn_wifi_qr", width=px(150),
+                           show=False, callback=self._wifi_open_qr)
+        self.theme(b, "ghost")
+        with dpg.group(tag="wifi_pair_box"):
+            self.font(dpg.add_text("配對新手機"), "strong")
+            with dpg.group(horizontal=True, horizontal_spacing=px(16)):
+                side = self.QR_MODULES * self._qr_cell()
+                dpg.add_drawlist(width=side, height=side, tag="wifi_qr")
+                with dpg.group():
+                    tw = W - side - px(24)
+                    self.font(dpg.add_text(
+                        "在手機的「無線偵錯」裡點「使用 QR 圖碼配對裝置」，掃這張圖。"
+                        "每支手機只要配對一次。", wrap=tw), "body")
+                    self.font(dpg.add_text("", tag="wifi_qr_state", wrap=tw,
+                                           color=LOOK.INK_2), "small")
+                    dpg.add_button(label="換一張", tag="btn_qr_new", width=px(110),
+                                   show=False, callback=self._qr_new)
+                    dpg.add_spacer(height=px(6))
+                    self.font(dpg.add_text(
+                        "沒有這個選項的話，點「使用配對碼配對裝置」，再到上面的清單"
+                        "輸入配對碼。", wrap=tw, color=LOOK.INK_2), "small")
 
-            section("用配對碼配對",
-                    "手機上點「使用配對碼配對裝置」，把跳出來的視窗裡的「IP 位址和通訊埠」"
-                    "和 6 位數配對碼填在這裡。")
+        # ---- 清單裡找不到才用：手動 ----
+        dpg.add_spacer(height=px(6))
+        with dpg.collapsing_header(label="找不到手機？手動輸入", default_open=False):
+            note("有些網路（學校、公司）會擋住搜尋，這時候照手機「無線偵錯」畫面上的填。")
+            self.font(dpg.add_text("配對過"), "strong")
+            with dpg.group(horizontal=True):
+                t = dpg.add_input_text(tag="wifi_conn_addr", width=px(270),
+                                       hint="192.168.1.23", on_enter=True,
+                                       callback=self.wifi_connect)
+                self.font(t, "num")
+                dpg.add_button(label="連線", tag="btn_wifi_conn", width=px(110),
+                               callback=self.wifi_connect)
+            self.font(dpg.add_text("還沒配對"), "strong")
+            note("點「使用配對碼配對裝置」，填跳出來的 IP 位址、通訊埠和配對碼。")
             with dpg.group(horizontal=True):
                 t = dpg.add_input_text(tag="wifi_pair_addr", width=px(270),
                                        hint="192.168.1.23:37165")
@@ -1263,36 +1367,77 @@ class App(object):
                 dpg.add_button(label="配對", tag="btn_wifi_pair", width=px(110),
                                callback=self.wifi_pair)
 
-            section("手動連線",
-                    "已經配對過：填「無線偵錯」主畫面上的「IP 位址和通訊埠」"
-                    "（跟配對用的埠號不一樣）。")
-            with dpg.group(horizontal=True):
-                t = dpg.add_input_text(tag="wifi_conn_addr", width=px(270),
-                                       hint="192.168.1.23:41235", on_enter=True,
-                                       callback=self.wifi_connect)
-                self.font(t, "num")
-                dpg.add_button(label="連線", tag="btn_wifi_conn", width=px(110),
-                               callback=self.wifi_connect)
+        # ---- 遠端：手機從 Tailscale 的清單來，連線的按鈕在上面的清單裡 ----
+        with dpg.collapsing_header(label="不在同一個網路？用 VPN 連", tag="wifi_vpn",
+                                   default_open=False):
+            self.font(dpg.add_text("", tag="ts_state", wrap=W), "strong")
+            with dpg.group(horizontal=True, horizontal_spacing=px(48)):
+                half = (W - px(48)) // 2
+                with dpg.group():
+                    self.font(dpg.add_text("電腦", tag="ts_pc"), "strong")
+                    self.font(dpg.add_text(GUIDE.TS_PC, wrap=half), "body")
+                    b = dpg.add_button(label="下載 Tailscale", tag="btn_ts_get",
+                                       width=px(160), show=False,
+                                       callback=lambda: self.open_url(TAIL.DOWNLOAD_URL))
+                    self.theme(b, "ghost")
+                with dpg.group():
+                    self.font(dpg.add_text("手機", tag="ts_phone"), "strong")
+                    self.font(dpg.add_text(GUIDE.TS_PHONE, wrap=half), "body")
+            self.font(dpg.add_text("連線"), "strong")
+            self.font(dpg.add_text(GUIDE.TS_USE, wrap=W), "body")
+            self.font(dpg.add_text("用其他 VPN"), "strong")
+            self.font(dpg.add_text(GUIDE.VPN_OTHER, wrap=W), "body")
 
         dpg.add_spacer(height=px(4))
         dpg.add_separator()
-        with dpg.group(horizontal=True):
-            dpg.add_button(label="關閉", width=px(96), callback=self.hide_wifi_window)
-            with dpg.group() as g:
-                self.theme(g, "tight")
-                dpg.add_spacer(height=px(7))
-                self.font(dpg.add_text(
-                    "藍芽沒辦法：adb 只能走 USB 或網路，藍芽傳檔也進不去 B站 的快取資料夾。",
-                    color=LOOK.INK_2), "small")
+        dpg.add_button(label="關閉", width=px(96), callback=self.hide_wifi_window)
 
-    def show_wifi_window(self):
-        self.center_window("win_wifi")
-        dpg.show_item("win_wifi")
+    # ---- 手機廠牌：設定的步驟照廠牌寫 ----
+
+    def _brand_combo(self, tag):
+        with dpg.group(horizontal=True):
+            dpg.add_text("手機廠牌")
+            dpg.add_combo(GUIDE.BRANDS, tag=tag, width=px(260),
+                          callback=self._brand_pick)
+
+    def _brand_pick(self, sender, value):
+        self.cfg["phone_brand"] = value
+        save_config(self.cfg)
+        self._show_brand(value)
+
+    def _show_brand(self, brand=None):
+        """步驟換成這個廠牌的。沒指定就看現在用 USB 接著的是哪家，再來是上次選的。"""
+        brand = brand or GUIDE.brand_of(DEV.usb_phones()) or self.cfg.get("phone_brand")
+        if brand not in GUIDE.BRANDS:
+            brand = GUIDE.OTHER
+        for tag in ("wifi_brand", "usb_brand"):
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, brand)
+        if dpg.does_item_exist("wifi_steps"):
+            dpg.set_value("wifi_steps", GUIDE.wifi_steps(brand))
+        if dpg.does_item_exist("usb_body") and self._usb_shown in ("none", "off"):
+            dpg.set_value("usb_body",
+                          GUIDE.usb_steps(brand, plugged=self._usb_shown == "off"))
+
+    def show_wifi_window(self, *_, ask=None):
+        """ask：直接問要不要清除這支（序號）的配對。"""
+        self._wifi_ask = ask
+        self._wifi_phones_list = None
+        self._wifi_phones_sig = None
+        try:
+            self._wifi_qr_open = not DEV.paired_guids()
+        except Exception:
+            self._wifi_qr_open = True
         self._wifi_status("")
+        self._show_brand()
+        dpg.set_value("wifi_howto", self._wifi_qr_open)     # 第一次用的人才先攤開
+        self._ts_paint("", [])
         qr = getattr(self, "_qr", None)
         if not qr or qr["done"]:
             self._qr_new()
-        self._wifi_phones_sig = None
+        self._wifi_paint()
+        self.center_window("win_wifi")
+        dpg.show_item("win_wifi")
         if not getattr(self, "_wifi_watch", False):
             self._wifi_watch = True
             threading.Thread(target=self._wifi_watcher, name="wifi-watch",
@@ -1300,22 +1445,38 @@ class App(object):
 
     def hide_wifi_window(self, *_):
         self._wifi_watch = False
+        self._wifi_cancel()
         dpg.hide_item("win_wifi")
+
+    def _wifi_open_qr(self, *_):
+        self._wifi_qr_open = True
+        self._wifi_paint()
 
     def _wifi_status(self, text, kind="info"):
         if not dpg.does_item_exist("wifi_status"):
             return
         color = {"ok": LOOK.OK, "bad": LOOK.INK}.get(kind, LOOK.INK_2)
         dpg.set_value("wifi_status", text)
-        dpg.configure_item("wifi_status", color=color, show=bool(text))
+        dpg.configure_item("wifi_status", color=color)
+        dpg.configure_item("wifi_status_row", show=bool(text))
         self.font("wifi_status", "strong_s" if kind == "bad" else "small")
 
-    def _wifi_job(self, busy_text, fn):
-        """在背景跑一個 adb 動作，按鈕先停用，結果寫回視窗裡那一行。"""
-        if getattr(self, "_wifi_busy", False) or getattr(self, "_qr_busy", False):
+    def _wifi_locked(self):
+        return bool(self._wifi_busy or getattr(self, "_qr_busy", False))
+
+    def _wifi_job(self, busy_text, fn, key=None, cancel=True):
+        """
+        在背景跑一個 adb 動作，結果寫回視窗裡那一行。跑的時候視窗裡其他動作都停用；
+        key 是清單上哪一列（那顆按鈕會變成「連線中…」）。取消只是不等它了：
+        adb 停不下來，晚回來的結果直接丟掉。
+        """
+        if self._wifi_locked():
             return
-        self._wifi_busy = True
+        self._wifi_busy, self._wifi_row = True, key
+        tok = self._wifi_tok = object()
         self._wifi_status(busy_text)
+        dpg.configure_item("btn_wifi_cancel", show=cancel)
+        self._wifi_paint()
 
         def body():
             try:
@@ -1326,11 +1487,12 @@ class App(object):
                 result = ("出錯了：%s" % e, "bad", None)
 
             def done():
-                self._wifi_busy = False
-                if dpg.does_item_exist("wifi_prog"):
-                    dpg.configure_item("wifi_prog", show=False)
+                if self._wifi_tok is not tok:       # 取消了
+                    return
+                self._wifi_idle()
                 text, kind, after = result
                 self._wifi_status(text, kind)
+                self._wifi_paint()
                 if kind == "bad":
                     self.log("Wi-Fi：%s" % text)
                 if after:
@@ -1338,15 +1500,29 @@ class App(object):
             self.post(done)
         threading.Thread(target=body, name="wifi", daemon=True).start()
 
+    def _wifi_idle(self):
+        self._wifi_busy, self._wifi_row, self._wifi_tok = False, None, None
+        for tag in ("wifi_prog", "btn_wifi_cancel"):
+            if dpg.does_item_exist(tag):
+                dpg.configure_item(tag, show=False)
+
+    def _wifi_cancel(self, *_):
+        if not self._wifi_busy:
+            return
+        self._wifi_idle()
+        self._wifi_status("")
+        self._wifi_paint()
+
     def _fill(self, tag, value):
         if value and dpg.does_item_exist(tag) and not (dpg.get_value(tag) or "").strip():
             dpg.set_value(tag, value)
 
     # ---- 區網上的手機：視窗開著的時候，背景一直用 mDNS 找 ----
 
-    NOT_LISTENING = ("手機在網路上，但無線偵錯沒有在聽。螢幕鎖過的話，部分手機"
-                     "會悄悄停掉無線偵錯，畫面上卻還寫著開著、還顯示舊的埠號 —— "
-                     "在手機上把無線偵錯關掉再打開。")
+    # 螢幕鎖過之後，部分手機會停掉無線偵錯，設定畫面卻還寫著開著
+    NOT_LISTENING = "無線偵錯沒有回應，在手機上關掉再打開。"
+    NOT_FOUND = "找不到這支手機，看一下 IP 有沒有變。用 VPN 的話，兩邊都要連上。"
+    NOT_LISTENING_FAR = "無線偵錯沒有回應。手機要連著 Wi-Fi，再把無線偵錯關掉重開。"
 
     def _wifi_watcher(self):
         """
@@ -1355,6 +1531,7 @@ class App(object):
         視窗關掉（_wifi_watch 變 False）就停。
         """
         t0, probed, extra = time.time(), False, []
+        ts_at, ts_state, remote = 0.0, "", []
         try:
             browser = MDNS.Browser()
         except OSError as e:
@@ -1374,23 +1551,42 @@ class App(object):
                 if mine and not self._wifi_busy and not qr["done"]:
                     self._qr_pair(mine[0], svcs)
                     continue
+                if time.time() - ts_at > 5:
+                    ts_state, remote = TAIL.status()
+                    ts_at = time.time()
+                    self.post(lambda s=ts_state, r=remote: self._ts_paint(s, r))
                 # 用 Wi-Fi 連過、但沒在廣播的手機（有些網路擋廣播）：自己試埠號，只試一次
                 if not probed and time.time() - t0 > 3:
                     probed = True
                     seen = set(s.ip for s in svcs) | set(DEV.host_of(d.serial) for d in devs)
+                    seen |= set(r["ip"] for r in remote)    # 遠端的等使用者按再試
                     for h in self.cfg.get("wifi_hosts") or []:
                         if h not in seen and self._wifi_watch:
-                            extra.append(self._probe_host(h, "用 Wi-Fi 連過"))
-                    self.post(lambda: dpg.does_item_exist("wifi_prog")
-                              and dpg.configure_item("wifi_prog", show=False))
-                phones = self._wifi_phones(svcs, devs, extra, qr["name"])
+                            extra.append(self._probe_host(h))
+                phones = self._wifi_phones(svcs, devs, extra, qr["name"], remote)
                 self.post(lambda p=phones, n=time.time() - t0:
                           self._wifi_render(p, n))
         finally:
             browser.close()
 
-    def _wifi_phones(self, svcs, devs, extra, qr_name):
-        """（背景執行緒）把服務、adb 連著的、自己試出來的併成一支手機一筆。"""
+    def _ts_paint(self, state, phones):
+        """Wi-Fi 視窗的 Tailscale 那段：現在缺什麼、下一步做什麼。"""
+        if not dpg.does_item_exist("ts_state"):
+            return
+        online = any(p["online"] for p in phones)
+        dpg.set_value("ts_state", {
+            "": "正在看 Tailscale 的狀態…",
+            "missing": "先在電腦上安裝 Tailscale。",
+            "off": "電腦上的 Tailscale 還沒登入，或沒有打開。",
+        }.get(state) or ("都設定好了，在上面的清單按「連線」。" if online else
+                         "手機上的 Tailscale 沒有打開。" if phones else
+                         "電腦設定好了，換手機。"))
+        dpg.set_value("ts_pc", "電腦（完成）" if state == "on" else "電腦")
+        dpg.set_value("ts_phone", "手機（完成）" if phones else "手機")
+        dpg.configure_item("btn_ts_get", show=state == "missing")
+
+    def _wifi_phones(self, svcs, devs, extra, qr_name, remote=()):
+        """（背景執行緒）把服務、adb 連著的、自己試出來的、Tailscale 上的併成一支手機一筆。"""
         paired = DEV.paired_guids()
         names = self.cfg.get("wifi_names") or {}
         models = self.cfg.get("wifi_models") or {}
@@ -1406,7 +1602,8 @@ class App(object):
                 p = phones[key] = {"key": key, "ip": ip, "guid": guid,
                                    "model": names.get(ip, "") or models.get(guid, ""),
                                    "connect": "", "pair": "", "serial": "",
-                                   "paired": False, "away": False, "note": ""}
+                                   "paired": False, "away": False, "note": "",
+                                   "remote": ""}
             return p
         for s in svcs:
             if s.instance == qr_name:
@@ -1421,6 +1618,18 @@ class App(object):
                 p["pair"] = s.addr
             if key in paired:
                 p["paired"] = True
+        near = set(p["ip"] for p in phones.values()) | \
+            set(DEV.host_of(d.serial) for d in devs)
+        near_guids = set(p["guid"] for p in phones.values()) | \
+            set(d.serial.split("._adb-tls-", 1)[0] for d in devs)
+        for r in remote:
+            guid = guid_by_ip.get(r["ip"], "")
+            if r["lan"] in near or (guid and guid in near_guids):
+                continue                    # 就在同一個網路上，直接連比較快
+            p = phone(r["ip"], r["ip"])
+            p["remote"] = "on" if r["online"] else "off"
+            p["model"] = p["model"] or r["name"]
+            p["paired"] = guid in paired
         for d in devs:
             guid = d.serial.split("._adb-tls-", 1)[0]
             host = DEV.host_of(d.serial) if DEV._ADDR.match(d.serial) else ""
@@ -1451,13 +1660,6 @@ class App(object):
         if not dpg.is_item_shown("win_wifi"):
             self._wifi_watch = False          # 視窗被標題列的 X 關掉
             return
-        dpg.set_value("wifi_live", "　持續在找…" if elapsed < 15 or not phones
-                      else "　每秒更新")
-        sig = tuple((p["key"], p["ip"], p["model"], p["connect"], p["pair"], p["serial"],
-                     p["paired"], p["away"], p["note"]) for p in phones)
-        if sig == getattr(self, "_wifi_phones_sig", None):
-            return
-        self._wifi_phones_sig = sig
         # 記住每支配對過的手機叫什麼、在哪個 IP：它不在網路上的時候清單才寫得出
         # 名字，自己試埠號找到它的時候才對得回是哪支
         models = dict(self.cfg.get("wifi_models") or {})
@@ -1471,83 +1673,138 @@ class App(object):
                 ips != (self.cfg.get("wifi_guids") or {}):
             self.cfg["wifi_models"], self.cfg["wifi_guids"] = models, ips
             save_config(self.cfg)
+        self._wifi_phones_list = phones
+        self._wifi_paint()
+
+    def _wifi_paint(self):
+        """照目前的狀態重畫 Wi-Fi 視窗：手機清單、QR 收不收、按鈕能不能按。"""
+        if not dpg.does_item_exist("wifi_phones"):
+            return
+        phones, locked = self._wifi_phones_list, self._wifi_locked()
+        using = self.device.serial if self.phone_ready() else ""
+        sig = (phones is None, locked, self._wifi_row, self._wifi_ask,
+               self._wifi_qr_open, using) + tuple(
+            (p["key"], p["ip"], p["model"], p["connect"], p["pair"], p["serial"],
+             p["paired"], p["away"], p["note"], p["remote"]) for p in phones or ())
+        if sig == self._wifi_phones_sig:
+            return
+        self._wifi_phones_sig = sig
+        dpg.configure_item("wifi_pair_box", show=self._wifi_qr_open)
+        dpg.configure_item("btn_wifi_qr", show=not self._wifi_qr_open)
+        for tag in ("btn_wifi_qr", "btn_wifi_conn", "btn_wifi_pair", "btn_qr_new"):
+            dpg.configure_item(tag, enabled=not locked)
         # 重畫之前先把使用者打到一半的配對碼存起來
         typed = {}
-        for p in phones:
+        for p in phones or ():
             tag = "wifi_code_" + p["key"]
             if dpg.does_item_exist(tag):
                 typed[tag] = dpg.get_value(tag)
-        dpg.delete_item("wifi_phones", children_only=True)
+        P = "wifi_phones"
+        dpg.delete_item(P, children_only=True)
         self._wifi_code_inputs = []
         W = px(780)
         if not phones:
             self.font(dpg.add_text(
-                "還沒看到手機。確認手機和電腦連同一個 Wi-Fi、手機上「無線偵錯」開著、"
-                "手機螢幕亮著。從來沒配對過的話，先掃下面的 QR 圖碼。",
-                wrap=W, color=LOOK.INK_2, parent="wifi_phones"), "small")
+                "正在找…" if phones is None else
+                "正在找… 確認手機螢幕亮著、「無線偵錯」開著。",
+                color=LOOK.INK_2, parent=P, pos=(0, px(4))), "small")
+            dpg.configure_item(P, height=px(30))
             return
-        for p in phones:
+        # 每列一樣高：左邊名稱和狀態，右邊動作（靠右對齊）
+        H, bh = px(56), px(34)
+        for n, p in enumerate(phones):
+            y = n * H
+            by = y + (H - bh) // 2
+            right = [W]
+
+            def put(add, w, theme, gap=px(8)):
+                right[0] -= w
+                it = add(parent=P, pos=(right[0], by), width=w)
+                self.theme(it, theme)
+                right[0] -= gap
+                return it
+
+            def button(label, w, theme, cb, data=None):
+                put(lambda **k: dpg.add_button(label=label, height=bh, user_data=data,
+                                               enabled=not locked, callback=cb, **k),
+                    px(w), theme)
+
             title = p["model"] or (p["guid"][4:].rsplit("-", 1)[0] if p["guid"]
                                    else "Android 手機")
-            where = p["ip"] or ("" if p["away"] else "Wi-Fi")
-            with dpg.group(horizontal=True, parent="wifi_phones"):
-                if p["serial"]:
-                    b = dpg.add_button(label="用這支", width=px(110),
-                                       user_data=(p["serial"], p["ip"]),
-                                       callback=self._wifi_use)
-                    self.theme(b, "ink")
-                    state = "已經連上"
+            busy = self._wifi_row == p["key"]
+            col = LOOK.INK_2
+            if self._wifi_ask and self._wifi_ask in (p["key"], p["serial"]):
+                state = "清除後，要重新配對才能再連。"
+                button("取消", 80, "ghost", self._wifi_ask_forget)
+                button("清除", 80, "ink", self._wifi_forget, (p["guid"], p["ip"], title))
+            else:
+                if p["serial"] and p["serial"] == using:
+                    state, col = "使用中", LOOK.OK
+                elif p["serial"]:
+                    state, col = "已連上", LOOK.OK
+                    button("切換中…" if busy else "用這支", 110, "ink", self._wifi_use,
+                           (p["serial"], p["ip"], p["key"]))
                 elif p["pair"]:
                     tag = "wifi_code_" + p["key"]
-                    t = dpg.add_input_text(tag=tag, width=px(150), hint="6 位數配對碼",
-                                           decimal=True, on_enter=True,
-                                           default_value=typed.get(tag, ""),
-                                           user_data=(p["pair"], tag),
-                                           callback=self._wifi_pair_row)
+                    data = (p["pair"], tag, p["key"])
+                    state = "輸入手機上的配對碼"
+                    button("配對中…" if busy else "配對", 110, "ink",
+                           self._wifi_pair_row, data)
+                    t = put(lambda **k: dpg.add_input_text(
+                        tag=tag, hint="6 位數配對碼", decimal=True, on_enter=True,
+                        default_value=typed.get(tag, ""), user_data=data,
+                        readonly=locked, callback=self._wifi_pair_row, **k),
+                        px(150), "search")
                     self.font(t, "body")
                     self._wifi_code_inputs.append(tag)
-                    b = dpg.add_button(label="配對", width=px(90),
-                                       user_data=(p["pair"], tag),
-                                       callback=self._wifi_pair_row)
-                    self.theme(b, "ink")
-                    state = "配對視窗開著：填手機上的 6 位數配對碼"
+                elif p["remote"] == "on":
+                    state = "Tailscale 遠端連線"
+                    button("連線中…" if busy else "連線", 110, "ink",
+                           self._wifi_connect_remote, (p["ip"], p["key"], p["paired"]))
+                elif p["remote"]:
+                    state = "在手機上打開 Tailscale"
                 elif p["connect"] and p["paired"]:
-                    b = dpg.add_button(label="連線", width=px(110), user_data=p["connect"],
-                                       callback=self._wifi_connect_to)
-                    self.theme(b, "ink")
-                    state = "配對過了"
+                    state = "配對過"
+                    button("連線中…" if busy else "連線", 110, "ink",
+                           self._wifi_connect_to, (p["connect"], p["key"]))
                 elif p["connect"]:
-                    state = "還沒跟這台電腦配對 —— 掃下面的 QR 圖碼"
+                    state = "還沒配對"
+                    if self._wifi_qr_open:
+                        state += "，用手機掃下面的 QR 圖碼"
+                    else:
+                        button("配對…", 110, "ink", self._wifi_open_qr)
                 elif p["away"]:
-                    state = "配對過，現在不在網路上"
+                    state = "不在這個網路上"
                 else:
-                    state = "連不上"
-                with dpg.group() as g:
-                    self.theme(g, "tight")
-                    dpg.add_spacer(height=px(6))
-                    with dpg.group(horizontal=True):
-                        # tight 主題把項目間距拿掉了，間隔用字自己留
-                        self.font(dpg.add_text(title), "strong")
-                        if where:
-                            self.font(dpg.add_text("  " + where, color=LOOK.INK_2), "num")
-                        self.font(dpg.add_text(
-                            "　" + state, color=LOOK.OK if p["serial"] else LOOK.INK_2),
-                            "body")
+                    state = p["note"] or "連不上"
                 if p["paired"]:
-                    dpg.add_spacer(width=px(12))
-                    dpg.add_button(label="清除配對", width=px(100),
-                                   user_data=(p["guid"], p["ip"], title),
-                                   callback=self._wifi_forget)
-            if p["note"]:
-                self.font(dpg.add_text(p["note"], wrap=W, color=LOOK.INK_2,
-                                       parent="wifi_phones"), "small")
+                    if right[0] == W:           # 沒有主要動作的列也空出那一欄，才對得齊
+                        right[0] -= px(110) + px(8)
+                    button("清除配對", 100, "flat", self._wifi_ask_forget, p["key"])
+            room = right[0]
+            name = self.wrap(title, "strong", room * 2 // 3, 1)[0]
+            self.font(dpg.add_text(name, parent=P, pos=(0, y + px(9))), "strong")
+            if p["ip"]:
+                self.font(dpg.add_text(
+                    p["ip"], parent=P, color=LOOK.INK_2,
+                    pos=(int(self.measure(name, "strong")) + px(12), y + px(9))), "num")
+            self.font(dpg.add_text(self.wrap(state, "small", room, 1)[0], parent=P,
+                                   color=col, pos=(0, y + px(31))), "small")
+            self.hrule(LOOK.PAPER_3, 1, width=W, parent=P, track=False,
+                       pos=(0, y + H - 1))
+        dpg.configure_item(P, height=max(len(phones) * H, px(30)))
 
     def _wifi_use(self, sender, app_data, user_data):
-        serial, host = user_data
+        serial, host, key = user_data
 
         def work():
             return self._wifi_connected(serial, host)
-        self._wifi_job("切換中…", work)
+        self._wifi_job("切換中…", work, key)
+
+    def _wifi_ask_forget(self, sender, app_data, key):
+        """清單上按「清除配對」：先在那一列問一次（key 是 None 就是不清了）。"""
+        self._wifi_ask = key
+        self.post(self._wifi_paint)     # 不要在這顆按鈕自己的回呼裡把它刪掉
 
     # ---- 清除配對 ----
 
@@ -1580,41 +1837,28 @@ class App(object):
         return DEV.list_devices()
 
     def _forget_text(self, name):
-        pc = DEV.pc_name() or "這台電腦"
-        return ("電腦這邊的配對清掉了，不會再自動連 %s。手機那邊也要清的話：手機上"
-                "「無線偵錯」→「已配對的裝置」→「%s」→「忘記」。之後要再用，掃 QR 重新配對。"
-                % (name, pc))
+        return "已清除 %s 的配對。" % name
 
     def _wifi_forget(self, sender, app_data, user_data):
         guid, host, name = user_data
+        self._wifi_ask = None
 
         def work():
             devs = self._forget_phone(guid, host)
-            self.log("Wi-Fi：清除 %s 的配對" % name)
+            self.log("Wi-Fi：" + self._forget_text(name))
 
             def after():
                 self._wifi_phones_sig = None      # 清單下一輪整個重畫
                 self._after_wifi_drop(devs)
             return self._forget_text(name), "ok", after
-        self._wifi_job("清除配對…", work)
+        self._wifi_job("清除配對…", work, cancel=False)
 
     def forget_wifi_device(self, *_):
-        """裝置選單：清除現在這支（用 Wi-Fi 連著的）手機的配對。"""
+        """裝置選單的「清除配對…」：開 Wi-Fi 視窗，直接在那一列問。"""
         dev = self.device
         if dev is None or not dev.wireless:
             return
-        host = DEV.host_of(dev.serial) if DEV._ADDR.match(dev.serial) else ""
-        name = dev.model or dev.label
-
-        def work():
-            devs = self._forget_phone(DEV.guid_of(dev.serial), host)
-            self.log("Wi-Fi：" + self._forget_text(name))
-            return devs
-
-        def done(devs):
-            self._after_wifi_drop(devs)
-            self.show_log()
-        self.run_worker("清除配對", work, done)
+        self.show_wifi_window(ask=dev.serial)
 
     def _after_wifi_drop(self, devs):
         """Wi-Fi 連線斷掉之後：現在用的那支不見了就清空畫面，還有別支就換過去。"""
@@ -1627,16 +1871,18 @@ class App(object):
                 return
         if self.item is not None:
             self.select_item(None)
-        self.device = None
+        self.device, self._lost = None, False
         self.items, self.roots = [], []
         self._sync_device_ui()
         self.rebuild_library()
+        self.sync_enabled()
         if devs:                          # 還有別支（例如 USB 接著的）就換過去
             self.refresh_all()
 
     def _wifi_pair_row(self, sender, app_data, user_data):
-        addr, tag = user_data
-        self._wifi_pair_with(addr, dpg.get_value(tag) if dpg.does_item_exist(tag) else "")
+        addr, tag, key = user_data
+        self._wifi_pair_with(addr, dpg.get_value(tag) if dpg.does_item_exist(tag) else "",
+                             key)
 
     # ---- QR 圖碼配對 ----
 
@@ -1685,6 +1931,8 @@ class App(object):
             dpg.configure_item("wifi_qr_state",
                                color={"ok": LOOK.OK, "bad": LOOK.INK}.get(kind, LOOK.INK_2))
             self.font("wifi_qr_state", "strong_s" if kind != "info" else "small")
+            dpg.configure_item("btn_qr_new", show=kind == "bad")
+            self._wifi_paint()
 
     def _qr_pair(self, sv, svcs):
         """
@@ -1710,11 +1958,11 @@ class App(object):
             ok, why = DEV.pair_qr(sv.addr, qr["pw"], quoted)
             if not ok:
                 if why == "code" and len(qr["tried"]) < 2:
-                    self.post(lambda: self._qr_state("配對中…（換一種方式再試）"))
+                    self.post(lambda: self._qr_state("配對中…"))
                     return
-                text = {"code": "配對失敗：手機不接受這組密碼。按「換一張」，手機上重新掃一次。",
-                        "reach": "配對失敗：連不到手機。確認手機和電腦連同一個 Wi-Fi，"
-                                 "按「換一張」重新掃一次。"}.get(why, "配對失敗：%s" % why)
+                text = {"code": "配對失敗。按「換一張」再掃一次。",
+                        "reach": "配對失敗，連不到手機。確認連的是同一個網路，再按"
+                                 "「換一張」重掃。"}.get(why, "配對失敗：%s" % why)
                 qr["done"] = True
                 self.log("Wi-Fi：QR %s" % text)
                 self.post(lambda: self._qr_state(text, "bad"))
@@ -1725,7 +1973,7 @@ class App(object):
             serial = self._wait_wireless(sv.ip)
             if serial is None:
                 self.post(lambda: self._qr_state(
-                    "配對好了，但還連不上。手機會出現在上面的清單，按「連線」。", "ok"))
+                    "配對好了，在上面的清單按「連線」。", "ok"))
                 return
             text, kind, after = self._wifi_connected(serial, sv.ip)
 
@@ -1738,6 +1986,7 @@ class App(object):
             self.post(lambda e=e: self._qr_state(str(e), "bad"))
         finally:
             self._qr_busy = False
+            self.post(self._wifi_paint)
 
     def _wait_wireless(self, host, tries=10):
         """
@@ -1769,74 +2018,67 @@ class App(object):
         if dpg.does_item_exist("wifi_prog"):
             dpg.configure_item("wifi_prog", show=True)
             dpg.set_value("wifi_prog", done / float(max(total, 1)))
-        self._wifi_status("正在試 %s 的埠號…" % host)
 
-    def _probe_host(self, host, source):
-        """（背景執行緒）一台主機：在不在網路上、無線偵錯在哪個埠。回傳一列結果。"""
-        row = {"host": host, "source": source, "addrs": [], "note": ""}
-        if not DEV.host_reachable(host):
-            row["note"] = "不在網路上（手機沒連這個網路，或 IP 換了）"
+    def _probe_host(self, host, tok=None):
+        """
+        （背景執行緒）一台主機：在不在網路上、無線偵錯在哪個埠。回傳一列結果。
+        tok 是使用者按的那次動作，取消了就不要再動進度條；背景自己試的不顯示進度。
+        """
+        row = {"host": host, "addrs": [], "note": ""}
+        far = TAIL.is_tailnet(host)
+        ms = DEV.ping_ms(host, patient=far or tok is not None)
+        blind = ms is None and tok is not None and not far
+        if blind:
+            ms = 330.0          # 有些 VPN 擋 ping：使用者自己填的 IP 還是試試看埠號
+        if ms is None:
+            row["note"] = "連不到手機，確認手機上的 Tailscale 開著。" if far else \
+                self.NOT_FOUND
             return row
+
+        def show(d, n):
+            if tok is not None and self._wifi_tok is tok:
+                self._wifi_prog(d, n, host)
         ports = DEV.find_adb_ports(
-            host, progress=lambda d, n: self.post(
-                lambda d=d, n=n: self._wifi_prog(d, n, host)))
-        self.post(lambda: self._wifi_status(""))
+            host, timeout=DEV.scan_timeout(ms),
+            progress=lambda d, n: self.post(lambda: show(d, n)))
         row["addrs"] = ["%s:%d" % (host, p) for p, _ in ports]
         if not row["addrs"]:
-            row["note"] = self.NOT_LISTENING
+            row["note"] = self.NOT_FOUND if blind else \
+                self.NOT_LISTENING_FAR if far else self.NOT_LISTENING
         return row
 
-    def _show_wifi_results(self, rows):
-        if not dpg.does_item_exist("wifi_results"):
-            return
-        dpg.delete_item("wifi_results", children_only=True)
-        names = self.cfg.get("wifi_names") or {}
-        W = px(760)
-        for row in rows:
-            model = names.get(row["host"], "")
-            title = "%s（%s）" % (model, row["host"]) if model else row["host"]
-            for addr in row["addrs"] or [None]:
-                with dpg.group(horizontal=True, parent="wifi_results"):
-                    if addr:
-                        b = dpg.add_button(label="連線", width=px(90), user_data=addr,
-                                           callback=self._wifi_connect_to)
-                        self.theme(b, "ink")
-                    with dpg.group() as g:
-                        self.theme(g, "tight")
-                        dpg.add_spacer(height=px(6))
-                        self.font(dpg.add_text(
-                            "%s　埠號 %s" % (title, addr.rsplit(":", 1)[1])
-                            if addr else title), "body")
-                if not addr and row["note"]:
-                    self.font(dpg.add_text(row["note"], wrap=W, color=LOOK.INK_2,
-                                           parent="wifi_results"), "small")
-
-    def wifi_find_ip(self, *_):
-        text = (dpg.get_value("wifi_ip") or "").strip().replace("：", ":")
+    def _wifi_connect_remote(self, sender, app_data, user_data):
+        """清單上 Tailscale 的手機：只知道 IP，先試出埠號再連。"""
+        host, key, paired = user_data
 
         def work():
-            host = text.rsplit(":", 1)[0] if ":" in text else text
-            DEV.parse_addr(host + ":1")              # 只是借來檢查 IP 的格式
-            row = self._probe_host(host, "剛剛填的 IP")
+            row = self._probe_host(host, self._wifi_tok)
+            if not row["addrs"]:
+                return row["note"], "bad", None
+            DEV.drop_stale(host)
+            try:
+                serial = DEV.connect(row["addrs"][0])
+            except DEV.AdbError as e:
+                if paired:
+                    raise
+                self.log("Wi-Fi：%s" % e)
+                raise DEV.AdbError("連線失敗。這支手機要先在同一個網路跟這台電腦配對一次。")
+            return self._wifi_connected(serial, host)
+        self._wifi_job("連線中…", work, key)
 
-            def show():
-                self._show_wifi_results([row])
-            if row["addrs"]:
-                return "找到了，按「連線」。沒配對過的話，連線會告訴你要先配對。", "ok", show
-            return "這個 IP 沒找到無線偵錯，看上面的說明。", "info", show
-        self._wifi_job("找埠號…", work)
+    def _wifi_connect_to(self, sender, app_data, user_data):
+        addr, key = user_data
 
-    def _wifi_connect_to(self, sender, app_data, addr):
         def work():
             DEV.drop_stale(DEV.host_of(addr))
             serial = DEV.connect(addr)
             return self._wifi_connected(serial, DEV.host_of(serial))
-        self._wifi_job("連線中…", work)
+        self._wifi_job("連線中…", work, key)
 
     def wifi_pair(self, *_):
         self._wifi_pair_with(dpg.get_value("wifi_pair_addr"), dpg.get_value("wifi_code"))
 
-    def _wifi_pair_with(self, addr, code):
+    def _wifi_pair_with(self, addr, code, key=None):
         def work():
             DEV.pair(addr, code)
             host = DEV.host_of(DEV.parse_addr(addr))
@@ -1847,16 +2089,28 @@ class App(object):
             def ask():
                 if dpg.does_item_exist("wifi_conn_addr") and \
                         not (dpg.get_value("wifi_conn_addr") or "").strip():
-                    dpg.set_value("wifi_conn_addr", host + ":")
-            return ("配對好了，但還連不上。手機會出現在上面的清單，按「連線」；"
-                    "或在「手動連線」填無線偵錯主畫面上的 IP 位址和通訊埠。", "ok", ask)
-        self._wifi_job("配對中…", work)
+                    dpg.set_value("wifi_conn_addr", host)
+            return "配對好了，在清單裡按「連線」。", "ok", ask
+        self._wifi_job("配對中…", work, key)
 
     def wifi_connect(self, *_):
-        addr = dpg.get_value("wifi_conn_addr")
+        """手動連線：有填埠號就直接連，只填 IP 就自己試出埠號。"""
+        text = (dpg.get_value("wifi_conn_addr") or "").strip().replace("：", ":").rstrip(":")
 
         def work():
-            DEV.drop_stale(DEV.host_of(DEV.parse_addr(addr)))
+            tok = self._wifi_tok
+            if ":" in text:
+                addr = DEV.parse_addr(text)
+            else:
+                try:
+                    DEV.parse_addr(text + ":1")      # 只是借來檢查 IP 的格式
+                except ValueError:
+                    raise ValueError("填手機「無線偵錯」畫面上的 IP 位址，像 192.168.1.23。")
+                row = self._probe_host(text, tok)
+                if not row["addrs"]:
+                    return row["note"], "bad", None
+                addr = row["addrs"][0]
+            DEV.drop_stale(DEV.host_of(addr))
             serial = DEV.connect(addr)
             return self._wifi_connected(serial, DEV.host_of(serial))
         self._wifi_job("連線中…", work)
@@ -1910,12 +2164,15 @@ class App(object):
             except (DEV.AdbError, ValueError):
                 pass
         for host in hosts:
-            if not DEV.host_reachable(host):
+            # 最近連過的那支多等一下：走 VPN 時第一個封包可能比較慢
+            ms = DEV.ping_ms(host, patient=TAIL.is_tailnet(host) or host == hosts[0])
+            if ms is None:
                 continue
             label = "找 %s 的無線偵錯埠號" % host
             self.progress(0.02, label)
             ports = DEV.find_adb_ports(
-                host, progress=lambda d, n: self.progress(0.02 + 0.06 * d / n, label))
+                host, timeout=DEV.scan_timeout(ms),
+                progress=lambda d, n: self.progress(0.02 + 0.06 * d / n, label))
             for port, _ in ports:
                 addr = "%s:%d" % (host, port)
                 try:
@@ -1939,11 +2196,11 @@ class App(object):
 
         def work():
             DEV.disconnect(dev.serial)
-            self.log("Wi-Fi：中斷 %s（之後重新掃描不會再自動連它）" % dev.label)
+            self.log("Wi-Fi：中斷 %s，之後不會自動連它" % dev.label)
             return DEV.list_devices()
 
         def done(devs):
-            self.device = None            # 剛中斷的就是現在這支
+            self.device, self._lost = None, False    # 剛中斷的就是現在這支
             self._after_wifi_drop(devs)
         self.run_worker("中斷 Wi-Fi", work, done)
 
@@ -2149,6 +2406,24 @@ class App(object):
                 dpg.add_button(label="關閉", width=px(96),
                                callback=lambda: dpg.hide_item("win_restore"))
 
+        with dpg.window(label="確認還原", tag="win_undo", show=False,
+                        modal=True, width=px(720), height=px(470)):
+            dpg.add_text("", tag="undo_title", wrap=px(690))
+            with dpg.child_window(height=px(-190), tag="undo_list"):
+                pass
+            dpg.add_text("", tag="undo_text", wrap=px(690))
+            with dpg.group(horizontal=True):
+                b = dpg.add_button(label="確定還原", tag="btn_undo_go",
+                                   width=px(160), height=px(40),
+                                   callback=self.do_undo)
+                self.theme(b, "write")
+                self.font(b, "strong")
+                dpg.add_button(label="取消", width=px(96), height=px(40),
+                               callback=lambda: dpg.hide_item("win_undo"))
+                dpg.add_button(label="瀏覽其他檔案…", tag="btn_undo_pick",
+                               height=px(40), show=False,
+                               callback=self.undo_pick_file)
+
         with dpg.window(label="確認寫入", tag="win_confirm", show=False,
                         modal=True, width=px(720), height=px(420)):
             dpg.add_text("", tag="confirm_text", wrap=px(690))
@@ -2177,30 +2452,35 @@ class App(object):
                 dpg.add_button(label="關閉", width=px(96),
                                callback=lambda: dpg.hide_item("win_env"))
 
-        with dpg.window(label="USB 偵錯", tag="win_usb", show=False,
-                        modal=True, width=px(660), height=px(290)):
+        with dpg.window(label="用 USB 連線", tag="win_usb", show=False,
+                        modal=True, autosize=True, min_size=(px(560), px(80))):
             self.font(dpg.add_text("", tag="usb_title"), "strong")
-            dpg.add_spacer(height=px(4))
-            dpg.add_text("", tag="usb_body", wrap=px(620))
-            self.font(dpg.add_text("", tag="usb_hint", wrap=px(620),
+            with dpg.group(tag="usb_brand_row"):
+                self._brand_combo("usb_brand")
+            dpg.add_text("", tag="usb_body", wrap=px(520))
+            self.font(dpg.add_text("", tag="usb_hint", wrap=px(520),
                                    color=LOOK.INK_2), "small")
             dpg.add_spacer(height=px(8))
             with dpg.group(horizontal=True):
                 b = dpg.add_button(label="補上設定", tag="btn_usb_fix", width=px(130),
                                    callback=self.usb_fix)
-                self.theme(b, "write")
-                dpg.add_button(label="下載驅動程式", tag="btn_usb_driver",
-                               width=px(160), callback=lambda: self.open_url(
-                                   "https://developer.android.com/studio/run/win-usb"))
-                dpg.add_button(label="再問一次", tag="btn_usb_again", width=px(130),
-                               callback=self.usb_ask_again)
+                self.theme(b, "ink")
+                b = dpg.add_button(label="下載驅動程式", tag="btn_usb_driver",
+                                   width=px(160), callback=lambda: self.open_url(
+                                       "https://developer.android.com/studio/run/win-usb"))
+                self.theme(b, "ink")
+                b = dpg.add_button(label="再問一次", tag="btn_usb_again", width=px(130),
+                                   callback=self.usb_ask_again)
+                self.theme(b, "ink")
                 dpg.add_button(label="關閉", width=px(96),
                                callback=lambda: dpg.hide_item("win_usb"))
-            self.font(dpg.add_text("", tag="usb_note", wrap=px(620),
+            self.font(dpg.add_text("", tag="usb_note", show=False, wrap=px(520),
                                    color=LOOK.INK_2), "small")
 
+        # 高度跟著內容，但不超過主視窗（center_window 會設上限），多的用捲的
         with dpg.window(label="用 Wi-Fi 連線", tag="win_wifi", show=False,
-                        modal=True, width=px(820), height=px(720)):
+                        modal=True, autosize=True, min_size=(px(820), px(80)),
+                        on_close=self.hide_wifi_window):
             self._build_wifi_window()
 
         with dpg.window(label="訊息", tag="win_log", show=False,
@@ -2222,6 +2502,8 @@ class App(object):
 
         self._restore_sel = None
         self._restore_items = []
+        self._undo_items = []       # 「確認還原」視窗裡列的備份，舊的在前
+        self._undo_sel = None
 
     # ======================================================================= #
     # 啟用 / 停用
@@ -2232,10 +2514,27 @@ class App(object):
         has_cuts = bool(self.cuts)
         for tag, on in (
                 ("btn_load", not self.busy and self.item is not None
-                 and self.item.unsupported_reason() is None),
+                 and self.item.unsupported_reason() is None and not self._lost),
                 ("btn_play", loaded),
-                ("btn_write", loaded and has_cuts and not self.busy),
-                ("btn_seams", loaded and has_cuts and not self.busy),
+                ("btn_write", loaded and self.phone_ready() and not self.busy
+                 and not self._written
+                 and (has_cuts or self.gain_change() is not None)),
+                ("btn_seams", loaded and has_cuts and not self.busy
+                 and not self._written),
+                ("btn_undo", not self.busy and self.phone_ready()),
+                ("btn_reload", not self.busy and self.phone_ready()),
+                ("seg_gain_0", not self.busy),
+                ("seg_gain_1", not self.busy),
+                ("btn_gain_orig", not self.busy and self._gain is not None
+                 and (self._gain["target"] is not None
+                      or bool(self._gain["boosts"]))),
+                ("btn_quiet", self._list_mode == "quiet" or (
+                    self._gain is not None
+                    and self._gain["job"].loud is not None)),
+                ("btn_gain_dn", not self.busy and self._gain_next(-1) is not None),
+                ("btn_gain_up", not self.busy and self._gain_next(1) is not None),
+                ("btn_gain_def", not self.busy and self._gain is not None
+                 and self._gain["target"] != self.cfg["gain_default"]),
                 ("btn_add_cut", loaded and self.mark_in is not None
                  and self.mark_out is not None),
                 ("btn_mark_in", loaded),
@@ -2246,11 +2545,16 @@ class App(object):
                 ("btn_zoom_all", loaded),
                 ("btn_zoom_seam", loaded and has_cuts),
                 ("btn_rescan", not self.busy),
-                ("btn_accel", not self.busy and self.device is not None),
-                ("btn_accel_all", not self.busy and self.device is not None),
+                ("btn_space", not self.busy and self.phone_ready()),
+                ("btn_space_all", not self.busy and self.phone_ready()),
+                ("btn_accel", not self.busy and self.phone_ready()),
+                ("btn_accel_all", not self.busy and self.phone_ready()),
+                ("conn_btn_0", not self.busy),
+                ("conn_btn_1", not self.busy),
         ) + tuple(("tp_%d" % i, loaded) for i in range(7)):
             if dpg.does_item_exist(tag):
                 dpg.configure_item(tag, enabled=bool(on))
+        self._sync_quiet_btns()
 
     # ======================================================================= #
     # 裝置與清單
@@ -2272,7 +2576,7 @@ class App(object):
         if ok:
             self.refresh_all()
         else:
-            self.log("補好之後按「重新掃描」。")
+            self.log("補好之後按「重新掃描手機」。")
         self.sync_enabled()
         # 連不到手機（adb）或看不到畫面（ffmpeg/ffprobe）就等於不能用。
         # 這種時候不要只在訊息區留一行 —— 直接把「去哪裡拿、放哪裡」
@@ -2379,6 +2683,13 @@ class App(object):
             cfg = dpg.get_item_configuration(tag)
             vw = dpg.get_viewport_client_width()
             vh = dpg.get_viewport_client_height()
+            if cfg.get("autosize"):         # 高度照內容：開之前量不到，貼著上面開
+                w = cfg["min_size"][0]
+                top = px(8) if vh <= px(760) else \
+                    px(40) if tag == "win_wifi" else vh // 4
+                dpg.configure_item(tag, max_size=[vw, vh - top - px(8)],
+                                   pos=[max((vw - w) // 2, 0), top])
+                return
             dpg.configure_item(tag, pos=[max((vw - cfg["width"]) // 2, 0),
                                          max((vh - cfg["height"]) // 2, 0)])
         except Exception:
@@ -2514,7 +2825,7 @@ class App(object):
         self.show_log()
 
     def refresh_all(self):
-        def work():
+        def scan():
             hosts = list(self.cfg.get("wifi_hosts") or [])
             if hosts:
                 self._reconnect_wifi(hosts)
@@ -2526,8 +2837,7 @@ class App(object):
                     return ("usb", state, ids)
                 # 還沒接手機是正常狀態，不是錯誤：不要因此跳出訊息視窗，
                 # 左邊清單會寫下一步怎麼做
-                self.log("還沒看到手機：接上 USB 並開啟「USB 偵錯」，或用頂端裝置"
-                         "選單的「用 Wi-Fi 連線」。")
+                self.log("還沒連上手機。")
                 return None
             dev = self.device if self.device in devs else devs[0]
             for d in devs:
@@ -2545,29 +2855,62 @@ class App(object):
             self.progress(0.1, "找 B站 的快取目錄")
             roots = dev.find_roots()
             if not roots:
-                raise DEV.AdbError(
-                    "這台手機上找不到 B站 的緩存目錄。已經找過：\n"
-                    + "\n".join("  %s" % t.format(pkg=p)
-                                for p, _ in DEV.PACKAGES
-                                for t in DEV.ROOT_TEMPLATES[:1])
-                    + "\n（三種 B站 都找過了。確認 App 裡真的有下載好的影片。）")
+                # 新手機、還沒下載過影片都會這樣，也不是錯誤：左欄會寫
+                self.log("已經找過：\n"
+                         + "\n".join("  %s" % t.format(pkg=p)
+                                     for p, _ in DEV.PACKAGES
+                                     for t in DEV.ROOT_TEMPLATES[:1]))
+                self.log("手機上沒有 B站 的影片。")
+                return ("bare", devs, dev)
             for r in roots:
                 self.log("找到 %s：%s" % (r.label, r.path))
             self.progress(0.3, "讀取影片清單")
             items = dev.list_caches(roots, progress=self._mk_progress())
+            try:
+                SPACE.fill_usage(dev, items)
+            except DEV.AdbError as e:
+                self.log("讀不到實際占用（不影響剪輯）：%s" % e)
             self.progress(1.0, "完成")
             return devs, dev, roots, items
 
+        def work():
+            try:
+                return scan()
+            except Exception:
+                def failed():
+                    self._scanning = False
+                    self._paint_conn()
+                self.post(failed)
+                raise
+
         def done(res):
+            self._scanning, self._bare = False, None
+            self.progress(0.0, "")
             if res is None or res[0] == "usb":
-                self.devices, self.device, self.roots, self.items = [], None, [], []
-                self.set_usb_state(*(res[1:] if res else (None,)))
-                self.progress(0.0, "")
+                state, ids = res[1:] if res else (None, ())
+                if self.device is not None and (self.vtrack is not None or self._sessions):
+                    # 剪到一半：不清掉，等手機回來
+                    if not self._lost:
+                        self._mark_lost()
+                else:
+                    self._lost = False
+                    self.devices, self.device, self.roots, self.items = [], None, [], []
+                self.set_usb_state(state, ids, asked=True)
+                self.sync_enabled()
+                return
+            self._lost = False
+            if res[0] == "bare":
+                self.devices, self._bare = res[1], res[2]
+                self.device, self.roots, self.items = None, [], []
+                self.set_usb_state(None)
+                self.sync_enabled()
                 return
             self.set_usb_state(None)
             devs, dev, roots, items = res
             self.devices, self.device, self.roots, self.items = \
                 devs, dev, roots, items
+            self._space = {}
+            self._accel = {}
             if dev.wireless and DEV._ADDR.match(dev.serial) and dev.model:
                 names = dict(self.cfg.get("wifi_names") or {})
                 if names.get(DEV.host_of(dev.serial)) != dev.model:
@@ -2583,45 +2926,48 @@ class App(object):
                          "電腦會幫手機把檔案下載好。" % len(pend))
             self._sync_device_ui()
             self.rebuild_library()
-            self.progress(0.0, "")
+            self.sync_enabled()
 
-        self.run_worker("掃描", work, done)
+        if self.run_worker("掃描", work, done):
+            self._scanning = True
+            self._paint_conn()
 
     USB_LOG = {
-        "off": "手機用 USB 接著，但還沒開「USB 偵錯」—— adb 看不到它。",
-        "waiting": "手機接上了，正在問「允許 USB 偵錯嗎？」—— 在手機上按「允許」。",
-        "driver": "手機開了 USB 偵錯，但 Windows 少了讓 adb 找到它的設定 —— 按「補上設定」。",
-        "nodriver": "手機開了 USB 偵錯，但 Windows 沒有它的 adb 驅動程式。",
+        "off": "手機接上了，但還沒開 USB 偵錯。",
+        "waiting": "手機接上了，在手機上按「允許」。",
+        "driver": "手機接上了，但 Windows 還少一個設定。",
+        "nodriver": "手機接上了，但缺驅動程式。",
     }
+    _USB_FIND = GUIDE.FIND % "USB 偵錯" + "開好會自動繼續。"
     USB_TEXT = {
+        "none": (
+            "用 USB 接上手機",
+            "",                             # 步驟照廠牌寫，見 _show_brand
+            _USB_FIND + "\n接了沒反應，換一條能傳檔案的線（有些線只能充電）。"),
         "off": (
-            "手機接上了，但還沒開「USB 偵錯」",
-            "1. 手機：設定 → 關於手機 → 連點「版本號碼」7 次，打開開發人員選項\n"
-            "2. 設定 → 開發人員選項 → 打開「USB 偵錯」\n"
-            "3. 手機會問「允許 USB 偵錯嗎？」，按「允許」",
-            "每家手機的選單名稱不太一樣（部分手機在「系統管理」裡），找不到就在設定裡"
-            "搜尋「USB 偵錯」。開好之後這裡會自己繼續。"),
+            "手機還沒開 USB 偵錯",
+            "",
+            _USB_FIND),
         "waiting": (
-            "手機在問：允許 USB 偵錯嗎？",
-            "在手機上勾「一律允許這部電腦」，再按「允許」。按好之後這裡會自己繼續。",
-            "沒看到這個問題：先把手機螢幕解鎖；還是沒有就按「再問一次」。"),
+            "在手機上按「允許」",
+            "勾「一律允許這部電腦」，下次就不用再按。",
+            "沒看到的話，先解鎖手機，再按「再問一次」。"),
         "driver": (
-            "USB 偵錯開了，但 Windows 還少一個設定",
-            "Windows 已經接上手機的 adb 介面，但少了一個讓 adb 找得到它的設定"
-            "（部分手機常見）。按「補上設定」，Windows 會先問你是否允許。",
-            "只改這支手機這個 USB 介面的一個設定，不會安裝任何東西。"
-            "補好之後手機會問「允許 USB 偵錯嗎？」。"),
+            "Windows 還少一個設定",
+            "按「補上設定」，Windows 問要不要允許時按「是」。",
+            "只改這支手機的 USB 設定，不會安裝任何東西。"),
         "nodriver": (
-            "USB 偵錯開了，但 Windows 沒有這支手機的 adb 驅動程式",
-            "按「下載驅動程式」，照頁面上的步驟安裝 Google USB Driver"
-            "（或手機廠商的驅動程式）。裝好之後把手機拔掉再插一次。",
-            "裝好之後這裡會自己繼續。"),
+            "缺手機的驅動程式",
+            "照下載頁面的步驟安裝 Google USB Driver（或手機廠商的驅動程式），"
+            "再把手機拔掉重接。",
+            ""),
     }
 
-    def set_usb_state(self, state, ids=()):
+    def set_usb_state(self, state, ids=(), asked=False):
         """
         手機用 USB 接著、但還不能用的原因（見 DEV.usb_diagnosis），或 None。
-        狀態變了才跳視窗 —— 使用者關掉之後，同一個狀態不會一直跳回來。
+        狀態變了才跳視窗：使用者關掉之後，同一個狀態不會一直跳回來。
+        asked（使用者自己按了重新掃描）就一定跳。剪到一半斷線的不跳，左欄有寫。
         """
         old, self._usb_state = self._usb_state, state
         self._usb_fix_ids = list(ids) if state == "driver" else []
@@ -2630,27 +2976,59 @@ class App(object):
         if not dpg.does_item_exist("win_usb"):
             return
         if state is None:
-            dpg.hide_item("win_usb")
+            if old is not None:
+                dpg.hide_item("win_usb")
             return
+        self._fill_usb_window(state)
+        if state != old:
+            self._usb_note("")
+        if (state != old or asked) and not self._lost \
+                and not dpg.is_item_shown("win_env"):     # 還在補工具就先別擋
+            self.center_window("win_usb")
+            dpg.show_item("win_usb")
+
+    def show_usb_window(self, *_):
+        """左欄的按鈕：看現在這個狀態要怎麼處理；沒接手機就是整套接法。"""
+        self._fill_usb_window(self._usb_state or "none")
+        self.center_window("win_usb")
+        dpg.show_item("win_usb")
+
+    def _usb_note(self, text):
+        dpg.set_value("usb_note", text)
+        dpg.configure_item("usb_note", show=bool(text))
+
+    def _fill_usb_window(self, state):
         title, body, hint = self.USB_TEXT[state]
         dpg.set_value("usb_title", title)
         dpg.set_value("usb_body", body)
+        self._usb_shown = state
+        dpg.configure_item("usb_brand_row", show=state in ("none", "off"))
+        self._show_brand()
         dpg.set_value("usb_hint", hint)
+        dpg.configure_item("usb_hint", show=bool(hint))
         dpg.configure_item("btn_usb_again", show=state == "waiting")
         dpg.configure_item("btn_usb_fix", show=state == "driver", enabled=True)
         dpg.configure_item("btn_usb_driver", show=state == "nodriver")
-        if state != old:
-            dpg.set_value("usb_note", "")
-            if not dpg.is_item_shown("win_env"):     # 還在補工具就先別擋
-                self.center_window("win_usb")
-                dpg.show_item("win_usb")
+
+    def _mark_lost(self):
+        """手機連不到了。有載入影片就留著畫面等它回來，沒有就回到還沒連上的樣子。"""
+        self.log("手機斷線了。")
+        self._watch_ready = frozenset()
+        self._watch_miss = 0
+        if self.vtrack is None and not self._sessions:
+            self._after_wifi_drop([])
+            return
+        self._lost, self.devices = True, []
+        self._sync_device_ui()
+        self.rebuild_library()
+        self.sync_enabled()
 
     def usb_fix(self):
         """補上 adb 介面的設定（要系統管理員），補好就重開 adb，讓手機來問「允許」。"""
         ids = list(self._usb_fix_ids)
         if not ids:
             return
-        dpg.set_value("usb_note", "Windows 會問「是否允許這個 App 變更你的裝置？」，按「是」。")
+        self._usb_note("等你在 Windows 的視窗按「是」…")
         dpg.configure_item("btn_usb_fix", enabled=False)
         self._watching = True
 
@@ -2668,13 +3046,13 @@ class App(object):
                 self._watch_t = 0.0
                 self.log(msg)
                 if dpg.does_item_exist("usb_note"):
-                    dpg.set_value("usb_note", msg)
+                    self._usb_note(msg)
                     dpg.configure_item("btn_usb_fix", enabled=True)
             self.post(done)
         threading.Thread(target=body, name="fix-adb-usb", daemon=True).start()
 
     def usb_ask_again(self):
-        dpg.set_value("usb_note", "正在請手機再問一次…")
+        self._usb_note("正在讓手機再問一次…")
         self._watching = True           # 重開 adb 的這幾秒不要去問狀態
 
         def body():
@@ -2688,59 +3066,91 @@ class App(object):
                 self._watching = False
                 self._watch_t = 0.0
                 if dpg.does_item_exist("usb_note"):
-                    dpg.set_value("usb_note", msg)
+                    self._usb_note(msg)
             self.post(done)
         threading.Thread(target=body, name="adb-ask-again", daemon=True).start()
 
     def _tick_watch(self):
         """
-        還沒有手機的時候，每 2 秒問一次 adb（和 Windows）：
-        - 一插上、能用了 → 自己掃，不用找「重新掃描」
+        定期問 adb（和 Windows）手機的狀況：
+        - 用著的那支不見了（連續兩次）→ 標成斷線；同一支回來了 → 接著用
+        - 還沒有手機，一插上、能用了 → 自己掃，不用找「重新掃描」
         - 接著但 USB 偵錯沒開 → 跳出怎麼開
         - 手機在問「允許 USB 偵錯嗎？」 → 跳出要按什麼，按了就自己繼續
         只在看到的東西跟上次不一樣時才動作 —— 掃描失敗（例如手機裡沒有 B站）
-        不會每 2 秒再失敗一次。
+        不會每 2 秒再失敗一次。Wi-Fi 視窗開著的時候由它自己處理，這裡不插手。
         """
-        if (self.device is not None or self.busy or self._watching
-                or not ENV.have("adb")):
+        if (self.busy or self._watching or not ENV.have("adb")
+                or dpg.is_item_shown("win_wifi")):
             return
         now = time.time()
         if now < self._watch_t:
             return
-        self._watch_t = now + 2.0
+        self._watch_t = now + (3.0 if self.phone_ready() else 2.0)
         self._watching = True
+        using = self.phone_ready()
 
         def body():
             diag = (None, [])
             try:
                 rows = DEV.device_states()
-                if not any(r[1] == "device" for r in rows):
+                if not using and not any(r[1] == "device" for r in rows):
                     diag = DEV.usb_diagnosis(rows)
             except Exception:
                 rows = None
 
             def done():
                 self._watching = False
-                if rows is None or self.device is not None or self.busy:
+                if rows is None or self.busy or using != self.phone_ready():
                     return
                 ready = frozenset(r[0] for r in rows if r[1] == "device")
+                if using:
+                    if self.device.serial in ready:
+                        self._watch_miss = 0
+                    else:
+                        self._watch_miss += 1
+                        if self._watch_miss >= 2:
+                            self._mark_lost()
+                    return
                 first = self._watch_ready is None
                 new_ready = ready != self._watch_ready
                 self._watch_ready = ready
                 if ready:
                     if self._usb_state is not None:
                         self.set_usb_state(None)
-                    if new_ready and not first:
+                    if self._lost:
+                        self._phone_back(rows, new_ready)
+                    elif new_ready and not first:
                         self.log("看到手機了，開始掃描。")
                         self.refresh_all()
                     return
+                if self._bare is not None:
+                    self._bare = None
+                    self._sync_device_ui()
+                    self._paint_conn()
                 state, ids = diag
                 if state != self._usb_state:
-                    if state:
-                        self.log(self.USB_LOG[state])
+                    self.log(self.USB_LOG[state] if state else "手機沒有接著了。")
                     self.set_usb_state(state, ids)
             self.post(done)
         threading.Thread(target=body, name="adb-watch", daemon=True).start()
+
+    def _phone_back(self, rows, new_ready):
+        """
+        斷線之後又看到手機。同一條連線就直接接著用；同一型號、換了連線方式
+        （拔掉 USB 改走 Wi-Fi）就重新掃描。別支手機不自動換過去：標好的區間是原本那支的。
+        """
+        dev = self.device
+        ok = [r for r in rows if r[1] == "device"]
+        if any(r[0] == dev.serial for r in ok):
+            self._lost, self.devices = False, [dev]
+            self.log("手機接回來了。")
+            self._sync_device_ui()
+            self.rebuild_library()
+            self.sync_enabled()
+        elif new_ready and dev.model and any(r[2] == dev.model for r in ok):
+            self.log("手機接回來了，重新掃描。")
+            self.refresh_all()
 
     def on_device_pick(self, sender, app_data, user_data):
         if not (0 <= user_data < len(self.devices)):
@@ -2748,7 +3158,7 @@ class App(object):
         d = self.devices[user_data]
         if self.device is not None and d.serial == self.device.serial:
             return
-        self.device = d
+        self.device, self._lost = d, False
         self.log("改用裝置 %s" % d.label)
         self._sync_device_ui()
         self.refresh_all()
@@ -2770,47 +3180,33 @@ class App(object):
                          or needle in str(it.cid)]
         dpg.set_value("lib_count", str(len(self.items)) if self.items else "")
         dpg.delete_item("lib_list", children_only=True)
+        self._paint_conn()
         W = px(LIB_W)
         x = px(16)
         text_w = W - px(32) - px(11)          # 右邊留給捲軸
         if not self.filtered:
-            if self.items:
-                msg = "沒有符合「%s」的影片。" % needle
-            elif self.device is None and self._usb_state == "waiting":
-                msg = ("手機接上了，正在問「允許 USB 偵錯嗎？」。在手機上按「允許」，"
-                       "這裡會自己繼續。")
-            elif self.device is None and self._usb_state == "driver":
-                msg = ("手機開了 USB 偵錯，但 Windows 還少一個設定。按視窗裡的「補上設定」"
-                       "（關掉了的話按「重新掃描手機」再叫出來）。")
-            elif self.device is None and self._usb_state == "nodriver":
-                msg = ("手機開了 USB 偵錯，但 Windows 沒有它的 adb 驅動程式。"
-                       "按「重新掃描手機」看怎麼裝。")
-            elif self.device is None and self._usb_state == "off":
-                msg = ("手機接上了，但還沒開「USB 偵錯」。設定 → 開發人員選項 → "
-                       "打開「USB 偵錯」，開好之後這裡會自己繼續。")
-            elif self.device is None:
-                msg = ("還沒連上手機。接上 USB、開啟「USB 偵錯」，再按下面的「重新掃描手機」。"
-                       "沒有線的話，頂端的裝置選單裡有「用 Wi-Fi 連線」。")
-            else:
-                msg = "這台手機上沒有找到快取影片。先在 B站 App 裡下載幾支。"
+            # 還沒連上、手機裡沒影片：上面的 conn_box 已經寫了
+            msg = "沒有符合「%s」的影片。" % needle if self.items else ""
             for i, line in enumerate(self.wrap(msg, "small", text_w, 4)):
                 self.font(dpg.add_text(line, parent="lib_list", color=LOOK.INK_2,
                                        pos=(x, px(14) + i * px(21))), "small")
             return
 
         lh, lh_s = px(LOOK.SIZES["body"]), px(LOOK.SIZES["small"])
+        self._accel_rows = {}
         y = 0
         for n, it in enumerate(self.filtered):
             bad = it.unsupported_reason()
+            pending = ACC.is_pending(it)
             sel = it is self.item
             role = self.role_for(it.display_name, "strong" if sel else "body")
             lines = self.wrap(it.display_name, role, text_w, 2)
-            if ACC.is_pending(it):
-                bad = "還沒下載完，可以用電腦代下載"
-            why = self.wrap(bad if ACC.is_pending(it) else "不能剪：" + bad,
-                            "small", text_w, 2) if bad else []
+            # 沒下載完的不寫原因，寫一行「可代下載」（代下載時換成它自己的進度）
+            why = self.wrap("不能剪：" + bad, "small", text_w, 2) \
+                if bad and not pending else []
             h = (px(10) + len(lines) * (lh + px(4)) + px(2) + lh_s
-                 + (px(5) + len(why) * (lh_s + px(3)) if why else 0) + px(10))
+                 + (px(5) + len(why) * (lh_s + px(3)) if why else 0)
+                 + (px(5) + lh_s + px(3) if pending else 0) + px(10))
             dpg.add_selectable(label="", tag="sel_%d" % n, parent="lib_list",
                                pos=(0, y), height=h, default_value=sel,
                                user_data=n, callback=self.on_item_pick)
@@ -2825,7 +3221,8 @@ class App(object):
             quality = it.quality_desc or ("q" + it.quality_dir)
             meta = [(fmt_time(it.duration_s), "num_s", LOOK.INK_2),
                     (quality, "num_s" if quality.isascii() else "strong_s", LOOK.INK),
-                    (fmt_bytes(it.total_bytes), "num_s", LOOK.INK_2)]
+                    (fmt_bytes(it.used_bytes or it.total_bytes), "num_s",
+                     LOOK.INK_2)]
             if it.device_path == self._loaded_key or it.device_path in self._sessions:
                 meta.append(("已載入", "strong_s", LOOK.OK))
             for text, r, col in meta:
@@ -2840,10 +3237,57 @@ class App(object):
                     self.font(dpg.add_text(line, parent="lib_list", pos=(x, ty),
                                            color=LOOK.INK_2), "small")
                     ty += lh_s + px(3)
+            if pending:
+                self._add_accel_row(it.device_path, x, ty + px(5), text_w, lh_s)
             y += h
             self.hrule(LOOK.PAPER_3, 1, width=W, parent="lib_list", track=False,
                        pos=(0, y))
             y += 1
+
+    # 清單列上的代下載狀態：字（固定寬的欄）＋右邊一條細進度線
+    ACCEL_LOOK = {
+        None: ("可代下載", "OK", "strong_s"),
+        "queued": ("排隊中", "INK_2", "small"),
+        "dl": ("電腦下載 %d%%", "INK", "small"),
+        "push": ("推到手機 %d%%", "INK", "small"),
+        "check": ("核對 md5", "INK", "small"),
+        "ok": ("代下載好了", "OK", "strong_s"),
+        "fail": ("代下載失敗", "INK", "strong_s"),
+    }
+
+    def _add_accel_row(self, path, x, y, text_w, lh_s):
+        txt = dpg.add_text("", parent="lib_list", pos=(x, y))
+        col = int(self.measure("電腦下載 100%", "small")) + px(10)
+        bar_w = text_w - col
+        mid = y + lh_s // 2
+        trough = self.hrule(LOOK.PAPER_3, px(3), width=max(bar_w, 1),
+                            parent="lib_list", track=False, pos=(x + col, mid))
+        fill = self.hrule(LOOK.INK, px(3), width=1, parent="lib_list",
+                          track=False, pos=(x + col, mid))
+        self._accel_rows[path] = (txt, trough, fill, bar_w)
+        self._paint_accel_row(path)
+
+    def _paint_accel_row(self, path):
+        row = self._accel_rows.get(path)
+        if row is None or not dpg.does_item_exist(row[0]):
+            return
+        txt, trough, fill, bar_w = row
+        state, frac = self._accel.get(path) or (None, None)
+        text, color, role = self.ACCEL_LOOK[state]
+        if "%d" in text:
+            text = text % int(100 * (frac or 0))
+        dpg.set_value(txt, text)
+        dpg.configure_item(txt, color=getattr(LOOK, color))
+        self.font(txt, self.role_for(text, role))
+        bar = state in ("dl", "push", "check") and bar_w >= px(24)
+        dpg.configure_item(trough, show=bar)
+        dpg.configure_item(fill, show=bar,
+                           width=max(1, int(bar_w * min(1.0, frac or 0))))
+
+    def set_accel_state(self, path, state, frac=None):
+        """工作執行緒也能叫：記下狀態，交給 UI 執行緒重畫那一列。"""
+        self._accel[path] = (state, frac)
+        self.post(lambda: self._paint_accel_row(path))
 
     def on_item_pick(self, sender, app_data, user_data):
         item = self.filtered[user_data]
@@ -2878,7 +3322,9 @@ class App(object):
             "cuts": [list(c) for c in self.cuts],
             "mark_in": self.mark_in, "mark_out": self.mark_out,
             "playhead": self.playhead, "view": (self.view_a, self.view_b),
+            "gain": self._gain,
         }
+        self._gain = None                   # 收起來了，unload_video 不要把它清掉
         self._loaded_key = None
 
     def _restore_session(self, item):
@@ -3027,6 +3473,9 @@ class App(object):
             self.kv(P, "fragment", "%d → %d" % (total, total - gone)
                     if gone else str(total), width=W)
 
+        if it.used_bytes:
+            self.kv(P, "手機占用", fmt_bytes(it.used_bytes), width=W)
+
         P = outer
 
         if ACC.is_pending(it):
@@ -3049,7 +3498,7 @@ class App(object):
                 note = "本機還沒有這支，載入要從手機傳 %s。" % fmt_bytes(
                     it.total_bytes)
             if hist:
-                note += "這支在這台電腦上剪過 %d 次。" % len(hist)
+                note += "這支在這台電腦上改過 %d 次。" % len(hist)
             self.hrule(LOOK.PAPER_3, 1, width=W, parent=A, track=False)
             self.font(dpg.add_text(note, parent=A, wrap=W, color=LOOK.INK_2),
                       "small")
@@ -3064,9 +3513,24 @@ class App(object):
                                    callback=lambda: self.on_load_clicked(True))
                 self.theme(b, "flat")
                 self.font(b, "small")
+            if hist:
+                self._undo_button(A, W)
+            self._space_actions(A, W, it)
             return
 
         self.hrule(LOOK.PAPER_3, 1, width=W, parent=A, track=False)
+        if self._written:
+            self.font(dpg.add_text(
+                "已經寫回手機了。畫面上還是剪之前的時間軸，要接著改這支，"
+                "先載入寫好的版本。", parent=A, wrap=W), "body")
+            b = dpg.add_button(label="載入寫好的版本", tag="btn_reload", parent=A,
+                               width=W, height=px(44), callback=self.reload_written)
+            self.theme(b, "ink")
+            self.font(b, "strong")
+            self._undo_button(A, W)
+            self.sync_enabled()
+            return
+        self._gain_actions(A, W)
         self.font(dpg.add_text("吸附方向", parent=A, color=LOOK.INK_2), "small")
         with dpg.group(parent=A):
             self.seg("snap", ("外擴", "內縮"),
@@ -3086,11 +3550,14 @@ class App(object):
         b = dpg.add_button(label="匯出接縫片段", tag="btn_seams", parent=A,
                            width=W, height=px(36), callback=self.export_seams)
         self.theme(b, "ghost")
+        if self.vtrack.trimmed or DEV.stage_state(self.local).get("history"):
+            self._undo_button(A, W)
         vb, _ = self.media_sizes()
         warn = ("寫入前一定會先存一份乾淨原檔到 %s。" % short_path(
             self.cfg["backup_dir"], 1))
         if vb is not None:
-            warn += "檔案大小維持 {:,} bytes —— 手機容量不會變少。".format(vb)
+            warn += ("剪掉的部分會在手機上釋放空間，"
+                     "但 App 裡顯示的大小和時長不會變。")
         self.font(dpg.add_text(warn, parent=A, wrap=W, color=LOOK.INK_2),
                   "small")
 
@@ -3104,10 +3571,13 @@ class App(object):
         self.hrule(LOOK.PAPER_3, 1, width=W, parent=A, track=False)
         state = ("手機上下載到 %s / %s。" % (fmt_bytes(done), fmt_bytes(total))
                  if total else "手機上還在下載。")
-        self.font(dpg.add_text(
-            state + "電腦可以把同一份檔案下載好推過去，"
-            "之後在 App 裡按「繼續」就直接完成。", parent=A, wrap=W,
-            color=LOOK.INK_2), "small")
+        said = state + ("電腦可以把同一份檔案下載好推過去，"
+                        "之後在 App 裡按「繼續」就直接完成。")
+        if (self._accel.get(it.device_path) or (None,))[0] == "ok":
+            said = ("代下載好了，檔案已經在手機上。在 B站 的離線緩存讓它完成"
+                    "（還在「正在緩存」就按一下繼續），再按「重新掃描手機」。")
+        self.font(dpg.add_text(said, parent=A, wrap=W, color=LOOK.INK_2),
+                  "small")
         b = dpg.add_button(label="用電腦代下載", tag="btn_accel", parent=A,
                            width=W, height=px(44),
                            callback=lambda: self.on_accel_clicked(False))
@@ -3122,8 +3592,208 @@ class App(object):
             self.theme(b, "ghost")
             self.font(b, "small")
         self.font(dpg.add_text(
-            "會先關掉手機上的 B站 App。檔案推完就從電腦刪掉，不另存。",
+            "會先關掉手機上的 B站 App。做完之前先不要打開它：它一開就會"
+            "自己接著下載，跟電腦搶同一支，程式看到也會把它關掉。"
+            "檔案推完就從電腦刪掉，不另存。",
             parent=A, wrap=W, color=LOOK.INK_2), "small")
+
+    def _undo_button(self, A, W):
+        """改過的影片才有：還原這一支的備份。"""
+        b = dpg.add_button(label="還原備份…", tag="btn_undo", parent=A,
+                           width=W, height=px(36), callback=self.confirm_undo)
+        self.theme(b, "ghost")
+
+    # ======================================================================= #
+    # 省空間（剪過的影片，尾端補的 0 不要占手機空間）
+    # ======================================================================= #
+
+    def _space_actions(self, A, W, it):
+        """
+        以前剪過、還沒省空間的影片才有。新剪的寫回手機時就順手做了。
+        能省多少要讀手機上的檔案才知道，在背景查，查到再補上按鈕。
+        """
+        key = it.device_path
+        if key not in self._space:
+            self._check_space(it)
+            return
+        gain = self._space[key]
+        if not gain:
+            return
+        self.hrule(LOOK.PAPER_3, 1, width=W, parent=A, track=False)
+        text = ("這支剪過，但剪掉的部分還占著手機空間。" if gain > 0 else
+                "這支上次省空間時中斷了，檔案長度不對，App 可能播不了。")
+        self.font(dpg.add_text(
+            text + "處理時會先關掉手機上的 B站 App；影片內容和 App 裡顯示的"
+            "大小都不會變。", parent=A, wrap=W, color=LOOK.INK_2), "small")
+        b = dpg.add_button(
+            label="省空間（約 %s）" % fmt_bytes(gain) if gain > 0
+            else "補回檔案長度", tag="btn_space", parent=A, width=W,
+            height=px(36), callback=lambda: self.on_space_clicked(False))
+        self.theme(b, "ghost")
+        b = dpg.add_button(label="所有剪過的影片一起省空間", tag="btn_space_all",
+                           parent=A, width=W, height=px(34),
+                           callback=lambda: self.on_space_clicked(True))
+        self.theme(b, "flat")
+        self.font(b, "small")
+
+    def _check_space(self, it):
+        device = self.device
+        if device is None or self.busy:
+            return
+        table = self._space
+        table[it.device_path] = None
+
+        def body():
+            try:
+                rows = SPACE.plan(device, it)
+                # 沒有可省的量卻列出來 = 檔案停在變短的狀態，用 -1 表示
+                gain = sum(r[3] for r in rows) or (-1 if rows else 0)
+            except Exception as e:
+                self.log("查不到「%s」能省多少空間：%s" % (it.display_name[:40], e))
+                gain = 0
+
+            def show():
+                # 查的時候那支可能剛好被改過或重新掃描過，這個答案就不算數
+                if self._space is not table or it.device_path not in table:
+                    return
+                table[it.device_path] = gain
+                if gain and self.item is it and self.vtrack is None:
+                    self.show_selection()
+            self.post(show)
+
+        threading.Thread(target=body, name="查占用", daemon=True).start()
+
+    def _free_space(self, device, item, known):
+        """
+        寫回手機之後（工作執行緒裡）順手做。省不到不算寫入失敗，影片照樣能播；
+        只有檔案停在變短的狀態才要跳出來講。
+        """
+        self.progress(1.0, "省空間")
+        try:
+            saved = SPACE.free(device, item, known=known)
+            SPACE.fill_usage(device, [item])
+            if saved:
+                self.log("省空間：剪掉的部分不再占用手機，少占 %s。"
+                         % fmt_bytes(saved))
+        except SPACE.SpaceError as e:
+            self.log(str(e))
+            self.post(self.show_log)
+        except DEV.AdbError as e:
+            self.log("省空間沒做成（影片不受影響，之後可以再按「省空間」）：%s" % e)
+        self.post(lambda: self._space.pop(item.device_path, None))
+
+    def on_space_clicked(self, every):
+        if self.device is None:
+            self.log("沒有連上裝置。")
+            return
+        targets = [i for i in self.items if i.unsupported_reason() is None] \
+            if every else [self.item] if self.item is not None else []
+        if not targets:
+            return
+        device = self.device
+
+        def work():
+            for pkg in sorted({i.root.package for i in targets}):
+                device.force_stop(pkg)
+            total, n, failed = 0, 0, 0
+            for k, it in enumerate(targets):
+                self.progress(k / float(len(targets)),
+                              "省空間 %d / %d" % (k + 1, len(targets)))
+                try:
+                    saved = SPACE.free(device, it)
+                except SPACE.SpaceError as e:
+                    failed += 1
+                    self.log("%s：%s" % (it.display_name[:40], e))
+                    continue
+                if saved:
+                    n += 1
+                    total += saved
+                    self.log("  %s：少占 %s" % (it.display_name[:40],
+                                              fmt_bytes(saved)))
+            SPACE.fill_usage(device, targets)
+            return total, n, failed
+
+        def done(res):
+            total, n, failed = res
+            self.progress(0.0, "")
+            for it in targets:
+                self._space.pop(it.device_path, None)
+            self.rebuild_library()
+            self.show_selection()
+            if failed:
+                self.log("省空間：有 %d 支沒做完，看上面的說明。" % failed)
+                self.show_log()
+            elif n:
+                self.log("省空間完成：%d 支，手機多出 %s。" % (n, fmt_bytes(total)))
+            else:
+                self.log("沒有可以省的空間。")
+
+        self.run_worker("省空間", work, done)
+
+    def _mk_accel_progress(self, items):
+        """
+        代下載的進度條。只有一支時跟其他工作一樣寫「電腦下載 video.m4s  x / y」；
+        好幾支邊推邊下載時，下載和推送各算一半，標籤寫兩邊各做到第幾支。
+        標籤最後都寫「完成前別開 B站」：App 一開就會自己接著下載，跟電腦搶。
+        清單上每一支自己的那一列也跟著更新（下載／推送的百分比）。
+        回傳 (cb(stage, n) → progress callback, end(stage, n))。
+        """
+        warn = "　完成前別開 B站"
+        count = len(items)
+        sizes = [it.total_bytes or 0 for it in items]
+        grand = 2.0 * max(1, sum(sizes))
+        lock = threading.Lock()
+        finished = [0]          # 做完的那幾段的位元組（下載＋推送）
+        live = {}               # stage → (n, done, total, label)
+        # 下載和推送各自節流：共用的話先到的那邊會一直搶走，另一邊的列不會動
+        last = {"dl": 0.0, "push": 0.0}
+
+        def show():
+            if count == 1:
+                for stage in ("push", "dl"):
+                    if stage in live:
+                        _n, d, t, label = live[stage]
+                        self.progress(d / float(t or 1), "%s  %s / %s%s"
+                                      % (label, fmt_bytes(d), fmt_bytes(t),
+                                         warn))
+                        return
+                return
+            cur, parts = finished[0], []
+            for stage, name in (("dl", "下載"), ("push", "推到手機")):
+                if stage in live:
+                    n, d, t, _label = live[stage]
+                    cur += d
+                    parts.append("%s %d/%d %d%%"
+                                 % (name, n, count, 100 * d // max(t, 1)))
+            # 兩段之間（剛下載完還沒開始推、讀網址的那幾秒）兩邊都沒在跑
+            self.progress(cur / grand, "　".join(parts or ["準備中"]) + warn)
+
+        def cb(stage, n):
+            def f(done, total, label=""):
+                with lock:
+                    live[stage] = (n, done, total, label)
+                    now = time.perf_counter()
+                    if now - last[stage] < 0.1 and done < total:
+                        return
+                    last[stage] = now
+                    show()
+                    path = items[n - 1].device_path
+                    if label.startswith("在手機上核對"):
+                        self.set_accel_state(path, "check", 1.0)
+                    else:
+                        self.set_accel_state(path, stage,
+                                             done / float(total or 1))
+            return f
+
+        def end(stage, n, skipped=False):
+            """第 n 支的這一段做完了；skipped=True 表示後面的段也不做了。"""
+            with lock:
+                got = live.pop(stage, None)
+                size = got[2] if got else sizes[n - 1]
+                finished[0] += size * (2 if skipped and stage == "dl" else 1)
+                show()
+
+        return cb, end
 
     def on_accel_clicked(self, every):
         if self.device is None:
@@ -3136,36 +3806,156 @@ class App(object):
             return
         device = self.device
         work_dir = self.stage_dir
+        count = len(targets)
+
+        def tagged(n):
+            # 好幾支時下載和推送的訊息會交錯，每行標是第幾支
+            if count == 1:
+                return self.log
+            return lambda s: self.log("  第 %d 支：%s" % (n, s.strip()))
 
         def work():
+            """
+            邊推邊下載：一條執行緒在電腦上下載，這裡把下載好的推回手機。
+            電腦上最多同時放兩支（一支在推、一支在下載），暫存空間不會一直漲。
+            """
+            t0 = time.time()
             ok, failed = [], []
-            for n, it in enumerate(targets, 1):
-                self.log("電腦代下載（%d/%d）：%s"
-                         % (n, len(targets), it.display_name))
+            cb, end = self._mk_accel_progress(targets)
+            slots = threading.Semaphore(2)
+            ready = queue.Queue()
+            stop = threading.Event()
+            finished = threading.Event()
+            for it in targets:
+                self.set_accel_state(it.device_path, "queued")
+
+            def watchdog():
+                """
+                代下載期間 B站 被打開：它會自己接著下載、跟電腦搶同一支，
+                推的時候甚至會把檔案當壞的刪掉。看到就關掉（推完的 md5 核對
+                還會再擋一次，不符就重推）。
+                """
+                packages = {it.root.package for it in targets}
+                told = False
+                while not finished.wait(2.0):
+                    for pkg in packages:
+                        try:
+                            if not ACC.app_running(device, pkg):
+                                continue
+                            device.force_stop(pkg)
+                        except DEV.AdbError:
+                            continue
+                        if not told:
+                            self.log("偵測到手機上的 B站 被打開了，已經把它關掉：它一開就會"
+                                     "自己接著下載，跟電腦搶同一支。代下載完成前先別開它。")
+                            told = True
+                        else:
+                            self.log("B站 又被打開了，已經關掉。")
+
+            threading.Thread(target=watchdog, name="代下載：看著 B站",
+                             daemon=True).start()
+
+            def downloader():
                 try:
-                    r = ACC.accelerate(device, it, work_dir,
-                                       progress=self._mk_progress(), log=self.log)
-                    ok.append((it, r))
-                except ACC.AccelError as e:
-                    self.log("  代下載失敗：%s" % e)
-                    failed.append(it)
+                    for n, it in enumerate(targets, 1):
+                        slots.acquire()
+                        if stop.is_set():
+                            return
+                        self.log("電腦代下載（%d/%d）：%s"
+                                 % (n, count, it.display_name))
+                        try:
+                            job = ACC.fetch(device, it, work_dir,
+                                            progress=cb("dl", n), log=tagged(n))
+                        except ACC.AccelError as e:
+                            tagged(n)("  代下載失敗：%s" % e)
+                            failed.append(it)
+                            self.set_accel_state(it.device_path, "fail")
+                            end("dl", n, skipped=True)
+                            slots.release()
+                            continue
+                        end("dl", n)
+                        if stop.is_set():
+                            ACC.discard(job)
+                            return
+                        ready.put((n, it, job))
+                except BaseException as e:      # adb 斷線之類：整批停下來
+                    ready.put(e)
+                    return
+                ready.put(None)
+
+            threading.Thread(target=downloader, name="代下載：下載",
+                             daemon=True).start()
+            try:
+                while True:
+                    got = ready.get()
+                    if got is None:
+                        break
+                    if isinstance(got, BaseException):
+                        raise got
+                    n, it, job = got
+                    try:
+                        r = ACC.install(device, job, progress=cb("push", n),
+                                        log=tagged(n))
+                        ok.append((it, r))
+                        self.set_accel_state(it.device_path, "ok")
+                    except ACC.AccelError as e:
+                        tagged(n)("  代下載失敗：%s" % e)
+                        failed.append(it)
+                        self.set_accel_state(it.device_path, "fail")
+                    finally:
+                        end("push", n)
+                        slots.release()
+            except BaseException:
+                # 推送這邊出事：叫下載那條停手，已經下載好的也刪掉
+                stop.set()
+                slots.release()
+                while True:
+                    try:
+                        got = ready.get_nowait()
+                    except queue.Empty:
+                        break
+                    if isinstance(got, tuple):
+                        ACC.discard(got[2])
+                raise
+            finally:
+                finished.set()
+                # 整批中途停下的話，還沒做完的那幾支回到「可代下載」
+                for it in targets:
+                    st = (self._accel.get(it.device_path) or (None,))[0]
+                    if st not in ("ok", "fail"):
+                        self.set_accel_state(it.device_path, None)
+            page = None         # True：開到離線緩存頁；False：只開到主畫面
             if ok:
                 try:
-                    ACC.open_app(device, ok[0][0].root.package)
+                    page = ACC.open_app(device, ok[0][0].root.package)
                 except DEV.AdbError:
                     pass
-            return ok, failed
+            return ok, failed, time.time() - t0, page
 
         def done(res):
-            ok, failed = res
+            ok, failed, wall, page = res
             self.progress(0.0, "")
+            self.show_selection()       # 右欄那支如果剛做完，說明要跟著換
             if ok:
                 size = sum(r["bytes"] for _, r in ok)
                 secs = sum(r["download_s"] for _, r in ok)
-                self.log("代下載好 %d 支（%s，電腦下載花 %.0f 秒）。手機上已經打開"
-                         " B站：到「離線緩存 → 下載中」按繼續（或全部開始），App 會"
-                         "直接判定下載完成。好了之後按「重新掃描手機」。"
-                         % (len(ok), fmt_bytes(size), secs))
+                spent = "電腦下載花 %.0f 秒" % secs
+                if len(ok) > 1:
+                    spent += "，邊推邊下載前後共 %.0f 秒" % wall
+                if page:
+                    where = ("手機上已經打開 B站 的離線緩存頁，現在可以用了：剛代下載的"
+                             "如果還在「正在緩存」，按一下繼續（或全部開始）")
+                elif page is False:
+                    where = ("手機上已經打開 B站，現在可以用了：到「離線緩存」，剛代下載"
+                             "的如果還在「正在緩存」，按一下繼續（或全部開始）")
+                else:
+                    where = ("B站 現在可以打開了：到「離線緩存」，剛代下載的如果還在"
+                             "「正在緩存」，按一下繼續（或全部開始）")
+                self.log("代下載好 %d 支（%s，%s）。%s，App 會直接判定下載完成。"
+                         "好了之後按「重新掃描手機」。"
+                         % (len(ok), fmt_bytes(size), spent, where))
+            elif failed:
+                self.log("代下載沒有一支成功（原因看上面）。B站 現在可以打開了。")
             if failed:
                 self.post(self.show_log)
 
@@ -3261,6 +4051,9 @@ class App(object):
         else:
             self.player = None
             self.clear_preview()
+        self._written = False
+        self._gain = st["gain"] if st else None
+        self.start_gain()
         self._sync_footer()
         if st:
             self.view_a, self.view_b = st["view"]
@@ -3291,6 +4084,8 @@ class App(object):
         """
         local = Path(stage) / item.device_path.rsplit("/", 1)[-1]
         st = DEV.stage_state(local)
+        if refresh or not st.get("orig"):
+            self.drop_measure(local)
 
         if refresh and local.exists():
             self.log("放棄本機暫存，重新從手機拉。")
@@ -3359,13 +4154,18 @@ class App(object):
                     "但不是在這台電腦上剪的，所以查不到剪了哪些段。\n"
                     "時間軸已經是剪完的樣子，現在標的區間就是以目前這一版為準。"
                     % TRIM.human(track.tail_pad))
-        lines = ["這支之前剪過 %d 次（時間軸已經是剪完的樣子，"
+        lines = ["這支之前改過 %d 次（時間軸已經是改完的樣子，"
                  "現在標的區間就是以目前這一版為準）：" % len(hist)]
         for n, h in enumerate(hist, 1):
-            cuts = h.get("cuts") or []
-            lines.append("  第 %d 次 %s：移除 %d 段，共 %s%s"
-                         % (n, h.get("at", "?"), len(cuts),
-                            fmt_time(sum(b - a for a, b in cuts)),
+            cuts, gain = h.get("cuts") or [], h.get("gain")
+            did = []
+            if cuts or not gain:
+                did.append("移除 %d 段，共 %s"
+                           % (len(cuts), fmt_time(sum(b - a for a, b in cuts))))
+            if gain:
+                did.append(gain_text(gain))
+            lines.append("  第 %d 次 %s：%s%s"
+                         % (n, h.get("at", "?"), "、".join(did),
                             "；備份 %s" % Path(h["backup"]).name
                             if h.get("backup") else ""))
         return "\n".join(lines)
@@ -3376,6 +4176,9 @@ class App(object):
             self.player.shutdown()
         self.player = None
         self.src = None
+        self._drop_gain()
+        self._list_mode = "cuts"
+        self._written = False
         self.scrub.set_source(None)
         self.vtrack = None
         self.local = self.q_dir = None
@@ -3428,6 +4231,7 @@ class App(object):
     def set_mark_in(self):
         if self.vtrack is None:
             return
+        self._list_mode = "cuts"
         self.mark_in = self.playhead
         if self.mark_out is not None and self.mark_out <= self.mark_in:
             self.mark_out = None
@@ -3436,6 +4240,7 @@ class App(object):
     def set_mark_out(self):
         if self.vtrack is None:
             return
+        self._list_mode = "cuts"
         self.mark_out = self.playhead
         if self.mark_in is not None and self.mark_in >= self.mark_out:
             self.mark_in = None
@@ -3558,6 +4363,10 @@ class App(object):
         self._cell_inputs = []                   # 表格裡能改的時間格（_tick_inputs 用）
         self._cell_on = None
         dpg.delete_item(L, children_only=True)
+        self._quiet_btns = []
+        if self._list_mode == "quiet" and self._gain is not None:
+            self._fill_quiet_table(L)
+            return
         W = int(self.tl_w) - px(11) - 2          # 右邊留給捲軸
         C = self._cut_cols(W)
         HH, RH = self.ROW_H_HEAD, self.ROW_H
@@ -3704,6 +4513,7 @@ class App(object):
         if self.player is not None:
             self.player.pause()
         self.apply_segments()
+        self._sync_player_audio()
         if self.preview_mode == "result":
             # 落在被剪掉的區間裡就往後挪到保留處
             for a, b in (self.snapped()[0] or []):
@@ -3766,6 +4576,686 @@ class App(object):
         save_config(self.cfg)
         if self.player is not None:
             self.player.audio_offset = int(app_data) / 1000.0
+
+    # ======================================================================= #
+    # 音量：把這支調到目標響度
+    # ======================================================================= #
+    #
+    # 不讓人等：載入後背景先抽樣估一個響度（約一秒），馬上可以調、可以試聽；
+    # 整支再慢慢量準（GAIN.Meter），量過的存起來。寫入時還沒量完，就併在寫入的
+    # 進度裡等，不擋按鈕。
+    #
+    # self._gain 是這支的狀態：
+    #   job        背景量測（估的、量準的響度都在裡面）
+    #   target     要調到的響度；None = 原音量
+    #   last       這支之前寫過的音量變更（歷史裡最後一筆），沒有是 None
+    #   boosts     個別加大的小聲段落 [(起, 迄, 級數), ...]，疊在 target 上面
+    #   base       只看 target 算出來的（級數、每格級數、預估響度、小聲段落）
+    #   plan       加上 boosts 之後會變成怎樣；兩個都是算過就留著
+    #   path / path_for  調整後的音軌暫存檔、它是哪個設定的（試聽和寫入共用）
+
+    def meter(self):
+        if self._meter is None:
+            self._meter = GAIN.Meter(
+                self.stage_dir / ".gain_cache",
+                lambda job: self.post(lambda: self._gain_measured(job)))
+        return self._meter
+
+    def drop_measure(self, local):
+        """這支的音軌要換掉了，正在量的停下來。"""
+        if self._meter is not None:
+            self._meter.drop(local)
+
+    def start_gain(self):
+        """載入、接著剪、寫完之後：把這支排到最前面量。"""
+        if self.vtrack is None or self._written:
+            return
+        audio = Path(self.q_dir) / "audio.m4s"
+        st = DEV.stage_state(self.local)
+        key = ((st.get("orig") or {}).get("%s/audio.m4s" % Path(self.q_dir).name)
+               or {}).get("md5")
+        g = self._gain
+        if g is None:
+            done = [h["gain"] for h in st.get("history") or [] if h.get("gain")]
+            # 調過的不再自動帶入預設：大聲處已經壓過一次，不要無聲無息再壓一次
+            g = self._gain = {
+                "target": None if done else self.cfg["gain_default"],
+                "last": done[-1] if done else None,
+                "boosts": [], "base": None,
+                "plan": None, "path": None, "path_for": None, "rendering": False}
+        g["job"] = self.meter().job(audio, key)
+        self._sync_player_audio()
+
+    def _gain_measured(self, job):
+        """估好、量準、或是量不了。"""
+        g = self._gain
+        if g is None or g["job"] is not job:
+            return
+        if job.error:
+            self.log(job.error)
+        self._sync_player_audio()
+        self.refresh_inspector()
+        self.request_redraw()               # 最大聲／最小聲、小聲段落的標記
+        if self._list_mode == "quiet":
+            self._fill_cuts_table()
+        self.sync_enabled()
+
+    @staticmethod
+    def _gain_loud(g):
+        """回傳 (Loudness, 格數, 是不是量準的)；還沒有就是 None。"""
+        job = g["job"]
+        if job.loud is not None:
+            return job.loud, job.track.nframes, True
+        if job.quick is not None:
+            return job.quick + (False,)
+        return None
+
+    def gain_now(self):
+        """這支現在的響度；還不知道（或整支無聲）是 None。"""
+        got = self._gain and self._gain_loud(self._gain)
+        return got[0].integrated() if got else None
+
+    @staticmethod
+    def _gain_key(g):
+        """這支現在的音量設定；試聽檔、快取都用它認。"""
+        return g["target"], tuple(g["boosts"])
+
+    def _gain_base(self):
+        """只看目標（還沒加上個別加大的段落）會怎樣；還不知道、不能調是 None。"""
+        g = self._gain
+        if g is None or g["job"].error:
+            return None
+        got = self._gain_loud(g)
+        if got is None:
+            return None
+        loud, n, exact = got
+        c = g["base"]
+        if c is None or c["target"] != g["target"] or c["exact"] != exact:
+            now = loud.integrated()
+            if now is None:
+                return None
+            if g["target"] is None:
+                base, steps, to = 0, np.zeros(n, np.int64), now
+            else:
+                base, steps, to = GAIN.plan(loud, n, g["target"])
+            # 整支調不到目標的話，跟實際調到的比，不然整支都會被當成小聲
+            ref = to if g["target"] is None else min(to, g["target"])
+            c = g["base"] = {
+                "target": g["target"], "exact": exact, "base": base,
+                "steps": steps, "now": now, "got": to, "ref": ref,
+                "curves": {},
+                "quiet": loud.quiet_parts(steps * GAIN.STEP_DB, ref)
+                if exact else []}
+        return c
+
+    def _gain_plan(self):
+        """照現在的設定算會變成怎樣；完全沒調、還沒估好、不能調都是 None。"""
+        g = self._gain
+        c = self._gain_base()
+        if c is None or (g["target"] is None and not g["boosts"]):
+            return None
+        key = self._gain_key(g) + (c["exact"],)
+        if g["plan"] is None or g["plan"]["key"] != key:
+            steps, to = c["steps"], c["got"]
+            if g["boosts"]:
+                loud, n, _ = self._gain_loud(g)
+                steps = GAIN.frame_steps(loud, n, c["base"], GAIN.boost_steps(
+                    n, loud.rate, g["boosts"]))
+                to = loud.integrated(steps * GAIN.STEP_DB)
+            g["plan"] = {"key": key, "target": g["target"], "exact": c["exact"],
+                         "base": c["base"], "any": bool(steps.any()),
+                         "steps": steps, "now": c["now"], "got": to}
+        return g["plan"]
+
+    def quiet_rows(self):
+        """
+        小聲段落的清單：[(起, 迄, 加了幾級), ...]。調過的那幾段固定留著，
+        換目標重新找的時候不會跑掉；整段都要剪掉的不列。
+        """
+        c = self._gain_base()
+        if c is None or not c["exact"]:
+            return []
+        mine = self._gain["boosts"]
+        rows = list(mine) + [
+            (a, b, 0) for a, b in c["quiet"]
+            if not any(a < y and b > x for x, y, _ in mine)]
+        snap = self.snapped()[0] or []
+        return sorted(q for q in rows
+                      if not any(x <= q[0] and q[1] <= y for x, y in snap))
+
+    def gain_change(self):
+        """有要寫回手機的音量變更就回傳預估（now / got / exact），沒有回 None。"""
+        p = self._gain_plan()
+        return p if p and p["any"] else None
+
+    def loud_marks(self, snap):
+        """
+        時間軸上的「最大聲」「最小聲」：[(名稱, 秒, 現在的響度, 調整後的響度或 None)]。
+        整支量準才有（抽樣估的不知道在哪裡）；要剪掉的段落不算。
+        """
+        g = self._gain
+        if g is None or g["job"].loud is None or g["job"].error:
+            return []
+        loud = g["job"].loud
+        p = self.gain_change()
+        key = (id(loud), tuple(map(tuple, snap)), p and p["key"])
+        if self._loud_memo[0] != key:
+            out = []
+            for name, i in zip(("最大聲", "最小聲"), loud.extremes(snap)):
+                if i is None:
+                    continue
+                t, now = loud.span_at(i)
+                to = loud.span_at(i, p["steps"] * GAIN.STEP_DB)[1] if p else None
+                out.append((name, t, now, to))
+            self._loud_memo = (key, out)
+        return self._loud_memo[1]
+
+    def _gain_next(self, way):
+        """按一下 −（-1）或 +（1）會變成哪個目標；不能再調回 None。"""
+        g = self._gain
+        if g is None or g["job"].error:
+            return None
+        cur = g["target"]
+        p = self._gain_base()
+        now = self.gain_now()
+        if cur is None:
+            if now is None:
+                if g["job"].quick is not None:      # 整支無聲
+                    return None
+                cur = self.cfg["gain_default"] or GAIN_START
+            else:
+                cur = round(now / GAIN_STEP) * GAIN_STEP
+        elif p and p["got"] is not None and p["got"] < cur - GAIN_STEP:
+            # 停在目標之前：再往上沒有用；往下要從實際的響度算，不然要空按好幾下
+            if way > 0:
+                return None
+            cur = round(p["got"] / GAIN_STEP) * GAIN_STEP
+        to = cur + way * GAIN_STEP
+        if way > 0:
+            return max(to, GAIN_MIN) if cur < GAIN_MAX else None
+        return min(to, GAIN_MAX) if cur > GAIN_MIN else None
+
+    def _drop_gain(self):
+        """丟掉這支的音量狀態（換掉、寫入之後）。量測照樣在背景跑完。"""
+        g, self._gain = self._gain, None
+        if g is not None:
+            if self.player is not None and self.q_dir is not None:
+                self.player.audio_path = str(Path(self.q_dir) / "audio.m4s")
+                self.player.audio_filter = None
+            self._remove_quiet(g["path"])
+
+    @staticmethod
+    def _remove_quiet(path):
+        """刪掉自己產生的音軌暫存。還被 ffplay 開著就算了，關程式時會再清一次。"""
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _gain_dir(self):
+        return self.stage_dir / ".gain"
+
+    def _make_gain(self, job, target, boosts):
+        """
+        （背景執行緒）照量準的結果產生調整後的音軌。
+        回傳 (檔案, 原本的響度, 調整後的響度)；不用調的話檔案是 None。
+        """
+        n = job.track.nframes
+        base, steps, got = GAIN.plan(job.loud, n, target) if target is not None \
+            else (0, np.zeros(n, np.int64), None)
+        if boosts:
+            steps = GAIN.frame_steps(job.loud, n, base, GAIN.boost_steps(
+                n, job.loud.rate, boosts))
+            got = job.loud.integrated(steps * GAIN.STEP_DB)
+        now = job.loud.integrated()
+        if not steps.any():
+            return None, now, got
+        data, _ = job.track.render(steps)
+        out = self._gain_dir() / ("%s-%d.m4s" % (job.path.parent.parent.name,
+                                                 time.time_ns()))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(data)
+        return str(out), now, got
+
+    def _gain_getter(self):
+        """
+        （主執行緒）記下現在的目標，回傳一個給背景執行緒叫的函式：等這支量準、
+        產生調整後的音軌，回傳跟 _make_gain 一樣的東西。試聽時做好的就直接用。
+        """
+        g, job, key = self._gain, self._gain["job"], self._gain_key(self._gain)
+        p = self.gain_change()
+        ready = g["path"] if g["path_for"] == key and p["exact"] else None
+
+        def get():
+            job.wait(lambda f: self.progress(f, "量準響度"))
+            if ready and os.path.isfile(ready):
+                return ready, p["now"], p["got"]
+            self.progress(0.0, "調整音量")
+            return self._make_gain(job, *key)
+        return get
+
+    def _render_gain(self):
+        """「成品」模式、已經量準：背景產生真正要寫入的音軌，換掉即時試聽。"""
+        g = self._gain
+        p = self.gain_change()
+        if p is None or not p["exact"] or g["rendering"] \
+                or g["path_for"] == self._gain_key(g):
+            return
+        g["rendering"] = True
+        job, key = g["job"], self._gain_key(g)
+
+        def body():
+            path = None
+            try:
+                path = self._make_gain(job, *key)[0]
+            except (GAIN.GainError, OSError) as e:
+                self.log("產生試聽用的音軌失敗，改用即時調整試聽：%s" % e)
+
+            def done():
+                g["rendering"] = False
+                old = g["path"]
+                # 失敗也記下目標，不要一直重試；寫入的時候會重做、會報錯
+                g["path"], g["path_for"] = path, key
+                self._remove_quiet(old)
+                if g is self._gain:
+                    self._sync_player_audio()
+                elif not any(s.get("gain") is g for s in self._sessions.values()):
+                    self._remove_quiet(path)    # 這支已經卸載了
+            self.post(done)
+
+        threading.Thread(target=body, name="gain-render", daemon=True).start()
+
+    def _sync_player_audio(self):
+        """
+        「成品」聽調整後的聲音，「原片」聽原本的。調整後的檔案還沒做好之前，
+        先讓 ffplay 邊播邊調，一按就聽得到。
+        """
+        if self.player is None or self.q_dir is None:
+            return
+        g = self._gain
+        p = self.gain_change() if self.preview_mode == "result" else None
+        path, af = str(Path(self.q_dir) / "audio.m4s"), None
+        parts = tuple(g["boosts"]) if p is not None else ()
+        if p is not None:
+            if g["path"] and g["path_for"] == self._gain_key(g):
+                path = g["path"]
+            elif parts and self.player.playing and not (
+                    g["path_for"] == self._gain_key(g)):
+                # 個別加大的段落要等檔案做好才聽得到（一兩秒），先照舊播著，
+                # 不要重播兩次
+                self._render_gain()
+                return
+            else:
+                af = "volume=%.3fdB" % (p["base"] * GAIN.STEP_DB)
+                parts = None if parts else ()       # 聽到的還不含個別加大
+                if p["base"] > 0:
+                    af += ",alimiter=limit=0.89:level=0"
+        self.player.audio_path, self.player.audio_filter = path, af
+        # 只有大小聲真的變了才重播；從即時調整換成做好的檔案，等下次播放再換
+        heard = (p["base"], parts) if p else (0, ())
+        if heard != getattr(self.player, "heard", (0, ())):
+            self.player.heard = heard
+            if self.player.playing:
+                self._gain_due = time.monotonic() + 0.25    # 連按幾下只重播一次
+        if p is not None:
+            self._render_gain()
+
+    def set_gain_target(self, target):
+        if self._gain is None:
+            return
+        self._gain["target"] = target
+        self._gain_edited()
+
+    def _gain_edited(self):
+        """音量設定改了：聲音、時間軸、清單、右欄都跟上。"""
+        self._sync_player_audio()
+        self.request_redraw()
+        if self._list_mode == "quiet":
+            self.post(self._fill_cuts_table)
+        self.post(self.refresh_inspector)   # 不要在按鈕自己的回呼裡把它刪掉
+        self.post(self.sync_enabled)
+
+    def reset_gain(self):
+        """回復原音量：整支的目標和個別加大的段落都拿掉。"""
+        if self._gain is not None:
+            self._gain["boosts"] = []
+            self.set_gain_target(None)
+
+    # ---- 小聲段落：找出比目標小聲一截的地方，個別加大 ----
+
+    def set_boost(self, a, b, k):
+        """把 a–b 這段設成多加 k 級（0 = 不另外加大）。"""
+        g = self._gain
+        if g is None or self.busy:
+            return
+        g["boosts"] = [q for q in g["boosts"] if (q[0], q[1]) != (a, b)]
+        if k > 0:
+            g["boosts"] = sorted(g["boosts"] + [(a, b, min(k, self._boost_max()))])
+        self._gain_edited()
+
+    def _boost_max(self):
+        c = self._gain_base()
+        return int(GAIN.MAX_BOOST_DB / GAIN.STEP_DB) - max(c["base"] if c else 0, 0)
+
+    def _boost_curve(self, a, b):
+        """這段加 0、1、2… 級各會多大聲；加了也沒用的級數不在裡面。"""
+        c = self._gain_base()
+        if (a, b) not in c["curves"]:
+            c["curves"][a, b] = GAIN.boost_curve(
+                self._gain["job"].loud, c["base"], a, b, self._boost_max())
+        return c["curves"][a, b]
+
+    def _fill_steps(self, a, b):
+        """這段要多加幾級才最接近目標（最多 12 dB）。"""
+        ref = self._gain_base()["ref"]
+        curve = self._boost_curve(a, b)[:GAIN.FILL_MAX + 1]
+        return min(range(len(curve)), key=lambda k: abs(curve[k] - ref)) \
+            if curve else 0
+
+    def on_boost_step(self, sender, app_data, user_data):
+        a, b, k = user_data
+        self.set_boost(a, b, k)
+
+    def on_boost_fill(self, sender, app_data, user_data):
+        a, b = user_data
+        self.set_boost(a, b, self._fill_steps(a, b))
+
+    def on_boost_all(self, sender, app_data, user_data):
+        if self._gain is None or self.busy:
+            return
+        rows = self.quiet_rows() if user_data else []
+        self._gain["boosts"] = [
+            (a, b, k) for a, b, k in ((a, b, self._fill_steps(a, b))
+                                      for a, b, _ in rows) if k > 0]
+        self._gain_edited()
+
+    def goto_quiet(self, sender, app_data, user_data):
+        a, b = user_data
+        self.seek_to(max(a - 2, 0))
+        self.zoom_to(a - 15, b + 15)
+
+    def show_list(self, mode):
+        """時間軸下面那塊清單：移除區段（cuts）或小聲段落（quiet）。"""
+        if mode != self._list_mode:
+            self._list_mode = mode
+            self.post(self._fill_cuts_table)
+            self.post(self.refresh_inspector)
+            self.post(self.sync_enabled)
+
+    def _fill_quiet_table(self, L):
+        W = int(self.tl_w) - px(11) - 2
+        HH, RH = self.ROW_H_HEAD, self.ROW_H
+        pad, gap = px(10), px(8)
+        cols = [("a", px(84)), ("len", px(60)), ("loud", px(136)), ("dn", px(30)),
+                ("add", px(70)), ("up", px(30)), ("fill", px(70))]
+        if sum(w for _, w in cols) + gap * 6 + 2 * pad > W:
+            cols = [c for c in cols if c[0] != "len"]
+        C, x = {}, pad
+        for key, w in cols:
+            C[key] = (x, w)
+            x += w + gap
+        self._quiet_btns = []
+
+        def text(value, x, y, color=LOOK.INK, small=False, h=RH):
+            size = px(LOOK.SIZES["small" if small else "body"])
+            for run in _ASCII_RUN.findall(value):
+                role = ("num_s" if small else "num") if run.isascii() \
+                    else ("small" if small else "body")
+                t = dpg.add_text(run, parent=L, color=color,
+                                 pos=(int(x), y + (h - size) // 2))
+                self.font(t, role)
+                x += self.measure(run, role)
+
+        def button(label, x, y, w, cb, data, theme="link", on=True, h=RH, tip=""):
+            b = dpg.add_button(label=label, parent=L, width=w, height=px(26),
+                               pos=(int(x), y + (h - px(26)) // 2),
+                               callback=cb, user_data=data)
+            self.theme(b, theme)
+            self.font(b, "small" if theme == "link" else "body")
+            self._quiet_btns.append((b, on))
+            if tip:
+                with dpg.tooltip(b):
+                    dpg.add_text(tip)
+
+        self.hrule(LOOK.PAPER_2, HH, width=W + px(11), parent=L, track=False,
+                   pos=(0, 0))
+        for key, label in (("a", "從"), ("len", "長"), ("loud", "響度 LUFS"),
+                           ("add", "另外加大")):
+            if key in C:
+                text(label, C[key][0], 0, LOOK.INK_2, True, HH)
+        back = "回到移除區段"
+        bw = int(self.measure(back, "small")) + px(8)
+        button(back, W - bw, 0, bw, lambda: self.show_list("cuts"), None, h=HH)
+        self.hrule(LOOK.PAPER_3, 1, width=W + px(11), parent=L, track=False,
+                   pos=(0, HH))
+        y = HH + 1
+        rows = self.quiet_rows()
+        c = self._gain_base()
+        if not rows:
+            text("沒有明顯比較小聲的段落。" if c and c["exact"]
+                 else "整支量準之後會列在這裡，不用等。", pad, y, LOOK.INK_2, True)
+        else:
+            # 第一列：一次處理全部
+            some = any(k for _, _, k in rows)
+            w = int(self.measure("全部補到目標", "body")) + px(24)
+            button("全部補到目標", pad, y, w, self.on_boost_all, True, "ink_s",
+                   tip="每段各自加大到跟目標差不多，最多加 12 dB；\n"
+                       "已經到頂的不會動。之後可以再逐段調。")
+            w2 = int(self.measure("全部取消", "body")) + px(24)
+            button("全部取消", pad + w + gap, y, w2, self.on_boost_all, False,
+                   "ghost_s", some)
+            y += RH + 1
+        p = self._gain_plan()
+        loud = self._gain["job"].loud if rows else None
+        for a, b, k in rows:
+            button(fmt_time(a), C["a"][0] - px(4), y,
+                   int(self.measure(fmt_time(a), "small")) + px(8),
+                   self.goto_quiet, (a, b),
+                   tip="跳到這段前面聽（切到「成品」才是調整後的聲音）")
+            if "len" in C:
+                text("%.0f s" % (b - a), C["len"][0], y, LOOK.INK_2)
+            old = loud.part_level(a, b, c["steps"] * GAIN.STEP_DB)
+            new = loud.part_level(a, b, p["steps"] * GAIN.STEP_DB) if k and p else None
+            if old is not None:
+                text("%.1f" % old + (" → %.1f" % new if new is not None else ""),
+                     C["loud"][0], y)
+            button("−", C["dn"][0], y, C["dn"][1], self.on_boost_step,
+                   (a, b, k - 1), "ghost_s", k > 0)
+            most = len(self._boost_curve(a, b)) - 1
+            add = "+%.1f dB" % (k * GAIN.STEP_DB) if k else \
+                "沒有" if most > 0 else "到頂了"
+            text(add, C["add"][0], y, LOOK.INK if k else LOOK.INK_2)
+            button("+", C["up"][0], y, C["up"][1], self.on_boost_step,
+                   (a, b, k + 1), "ghost_s", k < most,
+                   tip="" if k < most else "這段有些瞬間已經很大聲，再加也不會更大聲。\n"
+                   "把整支的目標調低一點，就有空間補這段。")
+            fill = self._fill_steps(a, b)
+            button("補到目標", C["fill"][0], y, C["fill"][1], self.on_boost_fill,
+                   (a, b), on=k != fill)
+            y += RH
+            self.hrule(LOOK.PAPER_3, 1, width=W + px(11), parent=L, track=False,
+                       pos=(0, y))
+            y += 1
+        dpg.add_spacer(parent=L, height=1, pos=(0, y))
+        self._sync_quiet_btns()
+
+    def _sync_quiet_btns(self):
+        for b, on in self._quiet_btns:
+            if dpg.does_item_exist(b):
+                dpg.configure_item(b, enabled=bool(on and not self.busy))
+
+    def on_gain_step(self, sender, app_data, user_data):
+        to = self._gain_next(user_data)
+        if to is not None:
+            self.set_gain_target(to)
+
+    def on_gain_seg(self, value):
+        if value.startswith("預設"):
+            self.set_gain_target(self.cfg["gain_default"])
+        else:
+            self.reset_gain()
+
+    def on_gain_default(self, *_):
+        """把現在這個設定記成預設，之後載入的影片自動帶入。"""
+        self.cfg["gain_default"] = self._gain["target"]
+        save_config(self.cfg)
+        self.post(self.refresh_inspector)
+        self.post(self.sync_enabled)
+
+    def _gain_actions(self, A, W):
+        """資訊欄的「音量」：這支會怎麼變、− / +、調回、預設。"""
+        g = self._gain
+        if g is None:
+            return
+        bad = bool(g["job"].error)
+        now, p = self.gain_now(), self.gain_change()
+        default = self.cfg["gain_default"]
+        if now is not None and not bad:
+            # 標題列右邊直接放這支的響度，不另外佔一列（最大字級時右欄很擠）
+            row = dpg.add_group(parent=A)
+            self.theme(row, "kv")
+            about = "" if g["job"].loud is not None else "約 "
+            self.kv(row, "音量", about + (
+                "%.1f → %.1f LUFS" % (p["now"], p["got"])
+                if p and abs(p["got"] - p["now"]) >= 0.1
+                else "%.1f LUFS" % now), width=W)
+        else:
+            self.font(dpg.add_text("音量", parent=A, color=LOOK.INK_2), "small")
+        if not bad:
+            self._gain_stepper(A, W, g["target"] if g["target"] is not None
+                               else now, g["target"] is not None)
+            if default is None:
+                b = dpg.add_button(label="回復原音量", tag="btn_gain_orig",
+                                   parent=A, width=W, height=px(32),
+                                   callback=self.reset_gain)
+                self.theme(b, "ghost")
+            else:
+                labels = ("現在音量" if g["last"] else "原音量", "預設 %.1f" % default)
+                on = {None: "" if g["boosts"] else labels[0],
+                      default: labels[1]}.get(g["target"], "")
+                with dpg.group(parent=A):
+                    self.seg("gain", labels, on, self.on_gain_seg,
+                             width=W // 2, height=px(32))
+                with dpg.tooltip(self._segs["gain"]["tags"][0]):
+                    dpg.add_text("調回這支現在在手機上的音量，不改它。")
+                with dpg.tooltip(self._segs["gain"]["tags"][1]):
+                    dpg.add_text("調回你設的預設目標。")
+        self.font(dpg.add_text(self._gain_note(), tag="gain_note", parent=A,
+                               wrap=W, color=LOOK.INK if bad else LOOK.INK_2),
+                  "small")
+        if not bad:
+            exact = g["job"].loud is not None
+            n = len(self.quiet_rows())
+            half = (W - px(8)) // 2
+            with dpg.group(horizontal=True, horizontal_spacing=px(8), parent=A):
+                quiet = self._list_mode == "quiet"
+                b = dpg.add_button(
+                    label="回到移除區段" if quiet
+                    else "小聲段落 %d" % n if exact else "小聲段落…",
+                    tag="btn_quiet", width=half, height=px(32),
+                    callback=lambda: self.show_list(
+                        "cuts" if quiet else "quiet"))
+                self.theme(b, "ghost")
+                self.font(b, "small")
+                with dpg.tooltip(b):
+                    dpg.add_text("比目標小聲一截的段落，可以個別加大。\n"
+                                 "兩頭會漸漸變大、變小，不會突然跳。\n"
+                                 "段落裡的底噪也會跟著變大。")
+                b = dpg.add_button(
+                    label="已是預設" if g["target"] == default else "設為預設",
+                    tag="btn_gain_def", width=W - px(8) - half, height=px(32),
+                    callback=self.on_gain_default)
+                self.theme(b, "ghost")
+                self.font(b, "small")
+                with dpg.tooltip(b):
+                    dpg.add_text("之後載入的影片會自動帶入%s，還是可以各別調。\n"
+                                 "要按「備份並寫入手機」才會真的改到影片。"
+                                 % ("原音量（不調）" if g["target"] is None
+                                    else "目標 %.1f" % g["target"]))
+        dpg.add_spacer(height=px(2), parent=A)
+
+    def _gain_stepper(self, A, W, value, chosen):
+        num = "%.1f" % value if value is not None else "…"
+        label = "目標" if chosen else "現在"
+        side = px(44)
+        tw = (self.measure(label, "small") + self.measure(num, "num_l")
+              + self.measure("LUFS", "num_v") + 2 * px(6))
+        pad = max(int((W - 2 * side - tw) / 2), 0)
+        role_y = {r: self._baseline_px(r) for r in ("small", "num_l", "num_v")}
+        top = max(role_y.values())
+        box = px(32)
+        line = max(px(LOOK.SIZES[LOOK.FONT_ROLES["num_l"][1]]), 1)
+        with dpg.group(horizontal=True, horizontal_spacing=0, parent=A):
+            dpg.add_button(label="−", tag="btn_gain_dn", width=side,
+                           height=box, user_data=-1, callback=self.on_gain_step)
+            dpg.add_spacer(width=pad)
+            for i, (text, role, col) in enumerate((
+                    (label, "small", LOOK.INK_2), (num, "num_l", LOOK.INK),
+                    ("LUFS", "num_v", LOOK.INK_2))):
+                if i:
+                    dpg.add_spacer(width=px(6))
+                with dpg.group() as cell:
+                    self.theme(cell, "tight")
+                    dpg.add_spacer(height=max(int(round(
+                        (box - line) / 2 + top - role_y[role])), 1))
+                    self.font(dpg.add_text(text, color=col), role)
+            dpg.add_spacer(width=max(W - 2 * side - pad - int(tw), 0))
+            dpg.add_button(label="+", tag="btn_gain_up", width=side,
+                           height=box, user_data=1, callback=self.on_gain_step)
+        for tag, tip in (("btn_gain_dn", "小聲一級（1.5 dB）"),
+                         ("btn_gain_up", "大聲一級（1.5 dB）")):
+            with dpg.tooltip(tag):
+                dpg.add_text(tip + "\nLUFS 是整支的平均響度，越接近 0 越大聲。")
+
+    def _gain_note(self):
+        g = self._gain
+        job = g["job"]
+        if job.error:
+            return job.error
+        got = self._gain_loud(g)
+        if got is None:
+            return "正在估這支的音量…"
+        if self.gain_now() is None:
+            return "這支幾乎沒有聲音，沒辦法調。"
+        p, base = self._gain_plan(), self._gain_base()
+        if p is None:
+            text = ("上次已經調到 %.1f，先不再動。要回到最初的音量，"
+                    "按下面的「還原備份…」。" % g["last"]["to"]
+                    if g["last"] else "維持原音量。要調整就按 − 或 +。")
+        elif g["boosts"]:
+            text = "另外加大了 %d 段。切到「成品」試聽。" % len(g["boosts"])
+        elif base["got"] < p["target"] - GAIN_STEP:
+            if p["base"] * GAIN.STEP_DB > GAIN.MAX_BOOST_DB - GAIN_STEP:
+                text = ("幾乎沒有聲音，最多只加 %d dB，再高只是放大雜訊。"
+                        % GAIN.MAX_BOOST_DB)
+            else:
+                text = "有些瞬間已經很大聲，再調高會把大小聲壓平，所以沒調到目標。"
+        elif not p["any"]:
+            text = "已經在目標附近，不用調。"
+        else:
+            text = "切到「成品」試聽調整後的聲音。"
+        if not got[2]:
+            text += "背景量準中 %d%%，不用等。" % int(100 * job.frac)
+        return text
+
+    def _tick_gain(self):
+        if self._gain_due and time.monotonic() >= self._gain_due:
+            self._gain_due = 0.0
+            if self.player is not None and self.player.playing:
+                self.player.seek(self.player.pos)
+        g = self._gain
+        if g is not None and g["job"].loud is None and \
+                dpg.does_item_exist("gain_note"):
+            note = self._gain_note()
+            if dpg.get_value("gain_note") != note:
+                dpg.set_value("gain_note", note)
+
+    def reload_written(self, *_):
+        """剪過並寫回去之後，改載入寫好的那一版。"""
+        self.unload_video()
+        self.show_selection()
+        self.on_load_clicked(False)
 
     def on_force_stop_toggle(self, sender, app_data):
         self.cfg["force_stop_after_write"] = bool(app_data)
@@ -3918,6 +5408,7 @@ class App(object):
         不用另外解釋。
         """
         self._pending_redraw = False
+        self._loud_hits = []
         D = "timeline"
         if not dpg.does_item_exist(D):
             return
@@ -3973,6 +5464,7 @@ class App(object):
             for x in (x0, x1):
                 dpg.draw_line((crisp(x), y), (crisp(x), y + px(5)),
                               color=LOOK.INK_2, thickness=1, parent=D)
+        self._draw_loud(snap, yb)
         if self.mark_in is not None and self.mark_out is not None:
             x0, x1 = sorted((self.t2x(self.mark_in), self.t2x(self.mark_out)))
             y = yb + px(17)
@@ -4131,6 +5623,78 @@ class App(object):
                     self.font(tt, "num_s")
             t += minor
 
+    def _draw_loud(self, snap, yb):
+        """
+        最大聲、最小聲：格子底部一根實心直條（高的是最大聲、矮的是最小聲），
+        名稱和響度寫在下面的標記帶。字放右邊，被擋到就放左邊，再不行只留直條。
+        """
+        D, W = "timeline", self.tl_w
+        # 小聲段落：貼著格子底部的灰條；加大過的變高、變深
+        for a, b, k in self.quiet_rows():
+            x0, x1 = max(self.t2x(a), 0), min(self.t2x(b), W)
+            if x1 <= 0 or x0 >= W:
+                continue
+            hot = self._hover == ("quiet", a)
+            col = LOOK.INK if hot else LOOK.INK_2 if k else LOOK.INK_3
+            dpg.draw_rectangle((x0, yb - px(8 if k else 4)),
+                               (max(x1, x0 + px(2)), yb), fill=col, color=col,
+                               parent=D)
+        taken = []
+        for t, lab in ((self.mark_in, "起"), (self.mark_out, "迄")):
+            if t is not None:
+                x = self.t2x(t)
+                taken.append((x - px(2), x + px(6) + self.measure(lab, "strong_s")))
+        gap = px(7)
+        marks = self.loud_marks(snap)
+        xs = [self.t2x(m[1]) for m in marks]
+        taken += [(x - px(3), x + px(3)) for x in xs if 0 <= x <= W]
+        for (name, t, now, to), x in zip(marks, xs):
+            if not 0 <= x <= W:
+                continue
+            hot = self._hover == ("loud", name)
+            tall = 0.6 if name == "最大聲" else 0.25
+            dpg.draw_rectangle((x - px(2), yb - self.TL_CELLS * tall),
+                               (x + px(2), yb), fill=LOOK.INK,
+                               color=LOOK.INK, parent=D)
+            text = "%s %.1f" % (name, now)
+            if to is not None and "%.1f" % to != "%.1f" % now:
+                text += " → %.1f" % to
+            runs = [(r, "num_s" if r.isascii() else "small")
+                    for r in _ASCII_RUN.findall(text)]
+            tw = sum(self.measure(r, role) for r, role in runs)
+            for lx in (x + gap, x - gap - tw):
+                if lx >= px(2) and lx + tw <= W - px(2) and not any(
+                        lx - px(4) < b and lx + tw + px(4) > a for a, b in taken):
+                    break
+            else:
+                continue
+            taken.append((lx, lx + tw))
+            self._loud_hits.append((lx - px(4), lx + tw + px(4), name, t))
+            dpg.draw_rectangle((lx - px(3), yb + px(2)), (lx + tw + px(3), yb + px(17)),
+                               fill=LOOK.PAPER, color=LOOK.PAPER, parent=D)
+            for r, role in runs:
+                tt = dpg.draw_text((lx, yb + px(2)), r, size=px(16),
+                                   color=LOOK.INK if hot else LOOK.INK_2, parent=D)
+                self.font(tt, role)
+                lx += self.measure(r, role)
+
+    def _quiet_hit(self, loc):
+        """滑鼠在哪一條小聲段落上：(起, 迄) 或 None。"""
+        if self.y_band - px(10) <= loc[1] <= self.y_band:
+            t = self.x2t(loc[0])
+            for a, b, _ in self.quiet_rows():
+                if a <= t <= b:
+                    return a, b
+        return None
+
+    def _loud_hit(self, loc):
+        """滑鼠在哪個「最大聲／最小聲」的字上：(名稱, 秒) 或 None。"""
+        if self.y_band < loc[1] < self.y_foot:
+            for a, b, name, t in self._loud_hits:
+                if a <= loc[0] <= b:
+                    return name, t
+        return None
+
     def _draw_strike(self, i, x0, x1, secs, yc):
         D = "timeline"
         ym = yc + self.TL_CELLS * 0.5
@@ -4195,6 +5759,10 @@ class App(object):
                 kind, idx, side = self.tl_hit(loc[0])
                 if kind == "edge":
                     hover = ("edge", idx, side)
+                elif kind == "empty" and self._quiet_hit(loc):
+                    hover = ("quiet", self._quiet_hit(loc)[0])
+            elif loc is not None and self._loud_hit(loc):
+                hover = ("loud", self._loud_hit(loc)[0])
             elif loc is not None and loc[1] >= self.y_scroll:
                 thumb = self._scroll_thumb(self.tl_w)
                 if thumb is not None and thumb[0] <= loc[0] <= thumb[1]:
@@ -4253,7 +5821,18 @@ class App(object):
             return
         kind, idx, side = self.tl_hit(lx)
         t = self.x2t(lx)
-        if kind == "edge":
+        mark = self._loud_hit(loc)
+        part = self._quiet_hit(loc) if kind == "empty" else None
+        if part:
+            self._drag = {"kind": "pan", "t0": t, "va": self.view_a,
+                          "vb": self.view_b, "moved": False, "x0": lx,
+                          "seek": part[0], "list": "quiet"}
+        elif mark:
+            # 點一下跳到那 3 秒的開頭；按住拖還是平移
+            self._drag = {"kind": "pan", "t0": t, "va": self.view_a,
+                          "vb": self.view_b, "moved": False, "x0": lx,
+                          "seek": mark[1]}
+        elif kind == "edge":
             # 吸附後的邊緣對應的是「使用者要求的那一段」，所以改的是 self.cuts
             self._drag = {"kind": "edge", "idx": idx, "side": side}
         elif kind == "body":
@@ -4269,7 +5848,9 @@ class App(object):
         if drag is None:
             return
         if drag["kind"] == "pan" and not drag.get("moved"):
-            self.seek_to(drag["t0"])          # 只是點一下 -> 跳到那裡
+            if drag.get("list"):
+                self.show_list(drag["list"])
+            self.seek_to(drag.get("seek", drag["t0"]))   # 只是點一下 -> 跳到那裡
         elif drag["kind"] in ("edge", "body"):
             self.cuts.sort()
             self.refresh_cuts_ui()
@@ -4343,7 +5924,7 @@ class App(object):
         self.request_redraw()
 
     # 有提示字（placeholder）的輸入框；表格裡的時間格和 Wi-Fi 清單裡的配對碼另外記
-    HINTED = ("lib_filter", "wifi_ip", "wifi_pair_addr", "wifi_code", "wifi_conn_addr")
+    HINTED = ("lib_filter", "wifi_pair_addr", "wifi_code", "wifi_conn_addr")
 
     def _active_input(self):
         """
@@ -4425,6 +6006,7 @@ class App(object):
         self._tick_hover()
         self._tick_watch()
         self._tick_inputs()
+        self._tick_gain()
 
         frame = None
         if self.player is not None and self.player.playing:
@@ -4495,7 +6077,8 @@ class App(object):
     # ======================================================================= #
 
     def confirm_write(self):
-        if self.vtrack is None or not self.cuts:
+        gain = self.gain_change()
+        if self.vtrack is None or not (self.cuts or gain):
             return
         snap, rows = self.snapped()
         if snap is None:
@@ -4507,11 +6090,20 @@ class App(object):
         lines = [
             "影片：%s" % self.item.display_name,
             "手機路徑：%s" % self.item.device_path,
-            "",
-            "要移除 %d 段，共 %.1f 秒（原片 %s → 成品 %s）："
-            % (len(snap), total, fmt_dur(self.duration),
-               fmt_dur(self.duration - total)),
         ]
+        if gain:
+            lines += ["", "音量：%s%.1f → %.1f LUFS（不重新壓縮）"
+                      % ("" if gain["exact"] else "約 ", gain["now"], gain["got"])]
+            parts = self._gain["boosts"]
+            for a, b, k in parts[:6]:
+                lines.append("    另外加大 %s - %s   （+%.1f dB）"
+                             % (fmt_time(a), fmt_time(b), k * GAIN.STEP_DB))
+            if len(parts) > 6:
+                lines.append("    …另外還有 %d 段" % (len(parts) - 6))
+        if snap:
+            lines += ["", "要移除 %d 段，共 %.1f 秒（原片 %s → 成品 %s）："
+                      % (len(snap), total, fmt_dur(self.duration),
+                         fmt_dur(self.duration - total))]
         for i, (a, b) in enumerate(snap, 1):
             lines.append("    %d. %s - %s   （%.1f s）"
                          % (i, fmt_time(a, True), fmt_time(b, True), b - a))
@@ -4519,10 +6111,13 @@ class App(object):
             "",
             "寫入前會先備份成一個檔案：",
             "    %s" % dest,
-            "",
-            "注意：檔案大小會維持原樣（尾端補 free box），所以手機容量不會變少"
-            " —— B站 不接受變小的檔案，會判定下載不完整而卡在「正在緩衝」。",
         ]
+        if snap:
+            lines += [
+                "",
+                "剪掉的部分會在手機上釋放空間。注意：App 裡顯示的大小和時長還是"
+                "剪之前的 —— B站 不接受變小的檔案，所以檔案大小要維持原樣。",
+            ]
         dpg.set_value("confirm_text", "\n".join(lines))
         self.center_window("win_confirm")
         dpg.show_item("win_confirm")
@@ -4530,9 +6125,19 @@ class App(object):
     def do_write(self):
         dpg.hide_item("win_confirm")
         snap, why = self.snapped()
-        if not snap:
+        gain = self.gain_change()
+        if snap is None or not (snap or gain):
             self.log("沒有可用的移除區間：%s" % (why or "還沒加"))
             return
+        did = {"cuts": [list(c) for c in snap]}
+        get_gain = self._gain_getter() if gain else None
+        tried = self._gain["path"] if gain else None    # 試聽用的那份要留著
+        if gain:
+            did["gain"] = {"from": round(gain["now"], 1),
+                           "to": round(gain["got"], 1),
+                           "parts": len(self._gain["boosts"])}
+        if self.player is not None:
+            self.player.pause()     # ffplay 開著音軌的話，等一下換不掉暫存檔
         item, device, local = self.item, self.device, self.local
         q_name = self.q_dir.name
         vtrack = self.vtrack
@@ -4544,10 +6149,28 @@ class App(object):
             dest = BK.unique_path(bdir, item.backup_stem)
             self.log("備份成 %s" % dest)
             man = BK.create(local, dest, item=item,
-                            extra={"cuts": [list(c) for c in snap]},
+                            extra=did,
                             progress=self._mk_progress("備份 "))
             self.log("備份完成（%s，%d 個檔案）"
                      % (fmt_bytes(dest.stat().st_size), len(man["files"])))
+
+            # 備份的時候背景還在量響度；還沒量完就在這裡等它
+            gain_path = None
+            if get_gain:
+                try:
+                    gain_path, now, to = get_gain()
+                except Exception:
+                    dest.unlink()           # 什麼都沒改到，不留一份多餘的備份
+                    raise
+                if gain_path:
+                    did["gain"].update({"from": round(now, 1), "to": round(to, 1)})
+                else:
+                    did.pop("gain")
+                    self.log("量準之後是 %.1f LUFS，已經在目標附近，音量不用動。"
+                             % now)
+                    if not snap:
+                        dest.unlink()
+                        return None
 
             # 2) 在另一個目錄做手術，暫存那份原檔保持乾淨
             out = Path(local).parent / (Path(local).name + ".out")
@@ -4558,39 +6181,48 @@ class App(object):
             for p in Path(local).glob("*.xml"):
                 shutil.copy2(p, out / p.name)
 
-            self.progress(0.0, "計算視訊")
-            v_src = Path(local) / q_name / "video.m4s"
-            a_src = Path(local) / q_name / "audio.m4s"
-            at = TRIM.Track(a_src)
+            if snap:
+                self.progress(0.0, "計算視訊")
+                v_src = Path(local) / q_name / "video.m4s"
+                a_src = Path(gain_path or Path(local) / q_name / "audio.m4s")
+                at = TRIM.Track(a_src)
 
-            vplan = TRIM.Plan(vtrack, "video")
-            vplan.cut_aligned([(int(round(a * vtrack.timescale)),
-                                int(round(b * vtrack.timescale)))
-                               for a, b in snap])
-            aplan = TRIM.Plan(at, "audio")
-            aplan.cut_exact([(int(round(a * at.timescale)),
-                              int(round(b * at.timescale)))
-                             for a, b in snap])
-            self.progress(0.3, "產生新的 video.m4s")
-            v_new, v_info = vplan.render(os.path.getsize(v_src))
-            self.progress(0.5, "產生新的 audio.m4s")
-            a_new, a_info = aplan.render(os.path.getsize(a_src))
+                vplan = TRIM.Plan(vtrack, "video")
+                vplan.cut_aligned([(int(round(a * vtrack.timescale)),
+                                    int(round(b * vtrack.timescale)))
+                                   for a, b in snap])
+                aplan = TRIM.Plan(at, "audio")
+                aplan.cut_exact([(int(round(a * at.timescale)),
+                                  int(round(b * at.timescale)))
+                                 for a, b in snap])
+                self.progress(0.3, "產生新的 video.m4s")
+                v_new, v_info = vplan.render(os.path.getsize(v_src))
+                self.progress(0.5, "產生新的 audio.m4s")
+                a_new, a_info = aplan.render(os.path.getsize(a_src))
 
-            drift = abs(v_info["removed_s"] - a_info["removed_s"])
-            self.log("video：移除 %d 個 fragment，新時長 %s"
-                     % (v_info["ndrop"], fmt_time(v_info["new_dur_s"])))
-            self.log("audio：移除 %d 個、精修 %d 個，新時長 %s"
-                     % (a_info["ndrop"], a_info["ntrim"],
-                        fmt_time(a_info["new_dur_s"])))
-            self.log("音畫差 %.3f s；尾端補回 video %s / audio %s bytes"
-                     % (drift, TRIM.human(v_info["tail_pad"]),
-                        TRIM.human(a_info["tail_pad"])))
-            if drift > 0.05:
-                self.log("警告：音畫差超過 50 ms，可能聽得出來不同步。")
+                drift = abs(v_info["removed_s"] - a_info["removed_s"])
+                self.log("video：移除 %d 個 fragment，新時長 %s"
+                         % (v_info["ndrop"], fmt_time(v_info["new_dur_s"])))
+                self.log("audio：移除 %d 個、精修 %d 個，新時長 %s"
+                         % (a_info["ndrop"], a_info["ntrim"],
+                            fmt_time(a_info["new_dur_s"])))
+                self.log("音畫差 %.3f s；尾端補回 video %s / audio %s bytes"
+                         % (drift, TRIM.human(v_info["tail_pad"]),
+                            TRIM.human(a_info["tail_pad"])))
+                if drift > 0.05:
+                    self.log("警告：音畫差超過 50 ms，可能聽得出來不同步。")
 
-            self.progress(0.6, "寫入本機")
-            changed = TRIM.write_back(out, out / q_name, v_new, a_new,
-                                      v_info, a_info, snap, log=self.log)
+                self.progress(0.6, "寫入本機")
+                changed = TRIM.write_back(out, out / q_name, v_new, a_new,
+                                          v_info, a_info, snap, log=self.log)
+            else:
+                self.progress(0.6, "寫入本機")
+                changed = GAIN.write_audio(out / q_name, gain_path)
+            if gain_path:
+                self.log("音量：%.1f → %.1f LUFS"
+                         % (did["gain"]["from"], did["gain"]["to"]))
+                if gain_path != tried:
+                    self._remove_quiet(gain_path)   # 這次才做的，用完就丟
 
             # 3) 推回手機
             report = device.push_cache(out, item, rels=changed,
@@ -4608,6 +6240,7 @@ class App(object):
             # 暫存的角色是「手機上現在那一份」，所以推完要跟著變成新版本。
             # 這樣下次編輯同一支不用重拉幾百 MB，而且標的時間跟手機上看到的
             # 是同一條時間軸 —— 要再剪一段廣告不必先還原原檔。
+            self.drop_measure(local)
             self.progress(0.0, "更新本機暫存")
             for rel in changed:
                 src = out / rel
@@ -4622,9 +6255,8 @@ class App(object):
                     mirror[rel] = {"size": f.stat().st_size,
                                    "md5": TRIM.md5_file(f)}
             hist = DEV.stage_state(local).get("history") or []
-            hist.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                         "cuts": [list(c) for c in snap],
-                         "backup": str(dest)})
+            hist.append(dict(did, at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                             backup=str(dest)))
             DEV.write_stage_state(local, {"orig": mirror, "history": hist})
             shutil.rmtree(out, ignore_errors=True)
 
@@ -4635,14 +6267,30 @@ class App(object):
                              % item.root.package)
                 except DEV.AdbError as e:
                     self.log("關閉 App 失敗（不影響結果）：%s" % e)
+            self._free_space(device, item,
+                             [r[0].rsplit("/", 1)[-1] for r in report])
             self.progress(1.0, "完成")
             return dest
 
         def done(dest):
+            self.progress(0.0, "")
+            if dest is None:
+                self.refresh_inspector()
+                self.sync_enabled()
+                return
             # 暫存的檔案已經換成剪過的版本，記憶體裡那份（原片的 fragment 和區間）
             # 對不上了：之後換去別支就不收起來，回來要重新載入
             self._sessions.pop(item.device_path, None)
-            self._loaded_key = None
+            if self.item is item and self.vtrack is not None:
+                self._drop_gain()
+                if snap:
+                    self._loaded_key = None
+                    self._written = True    # 再寫一次會把剪過的音軌再剪一遍
+                else:
+                    self.start_gain()       # 只換了音軌，時間軸還是對的；重新量
+                self.refresh_inspector()
+                self.sync_enabled()
+            self.rebuild_library()          # 清單上的占用變了
             self.log("寫入完成。備份在 %s" % dest)
             self.log("去 B站 App 播一下確認。如果不滿意，用「備份 → 還原備份」"
                      "把原檔放回去。")
@@ -4666,13 +6314,15 @@ class App(object):
             self.log("沒有可用的移除區間：%s" % (why or "還沒加"))
             return
         vtrack = self.vtrack
+        get_gain = self._gain_getter() if self.gain_change() else None
         out_dir = Path(self.cfg["backup_dir"]) / "preview"
         tag = Path(local).name
 
         def work():
             v_src = Path(local) / q_name / "video.m4s"
             a_src = Path(local) / q_name / "audio.m4s"
-            at = TRIM.Track(a_src)
+            gain_path = get_gain()[0] if get_gain else None
+            at = TRIM.Track(gain_path or a_src)
             vplan = TRIM.Plan(vtrack, "video")
             vplan.cut_aligned([(int(round(a * vtrack.timescale)),
                                 int(round(b * vtrack.timescale)))
@@ -4850,6 +6500,77 @@ class App(object):
                              "要先在 App 裡重新下載這支影片。")
         dpg.set_value("restore_detail", "\n".join(lines))
 
+    # ---- 從「這一支」直接還原：只列這支的備份，確認過才動手 ----
+
+    def confirm_undo(self):
+        it = self.item
+        if it is None or self.busy or self.device is None:
+            return
+        good, _ = BK.list_backups(self.cfg["backup_dir"])
+        self._undo_items = [
+            b for b in reversed(good) if b.device_path == it.device_path
+            and str(b.cid) == str(it.cid)
+            and b.quality_dir == str(it.quality_dir)]
+        dpg.delete_item("undo_list", children_only=True)
+        found = bool(self._undo_items)
+        dpg.set_value("undo_title", it.display_name)
+        for i, b in enumerate(self._undo_items):
+            with dpg.group(parent="undo_list"):
+                dpg.add_selectable(
+                    label="%s%s" % (b.created_at.replace("T", " "),
+                                    "（最早的一份）" if i == 0 else ""),
+                    tag="undo_%d" % i, user_data=i, callback=self.on_undo_pick)
+                dpg.add_text("    備份之後做的修改：%s" % self._did_text(b.m),
+                             color=LOOK.INK_2, wrap=px(660))
+        if not found:
+            dpg.add_text("在 %s 找不到這支的備份。備份如果搬到別的地方，"
+                         "可以自己選檔案。" % self.cfg["backup_dir"],
+                         parent="undo_list", wrap=px(660))
+        dpg.configure_item("btn_undo_go", enabled=found)
+        dpg.configure_item("btn_undo_pick", show=not found)
+        self._undo_sel = None
+        dpg.set_value("undo_text", "")
+        if found:
+            self.on_undo_pick(None, None, 0)
+        self.center_window("win_undo")
+        dpg.show_item("win_undo")
+
+    @staticmethod
+    def _did_text(m):
+        """manifest 記的那次寫入做了什麼。"""
+        cuts, gain = m.get("cuts") or [], m.get("gain")
+        did = []
+        if cuts:
+            did.append("移除 %d 段，共 %s"
+                       % (len(cuts), fmt_time(sum(b - a for a, b in cuts))))
+        if gain:
+            did.append(gain_text(gain))
+        return "、".join(did) or "沒有記錄"
+
+    def on_undo_pick(self, sender, app_data, user_data):
+        for i in range(len(self._undo_items)):
+            dpg.set_value("undo_%d" % i, i == user_data)
+        self._undo_sel = b = self._undo_items[user_data]
+        text = ("手機上這支會整支換回 %s 的樣子，那之後剪掉的片段和調過的音量"
+                "都會復原。\n現在手機上這一版不會另外備份，想要的話得重剪一次。"
+                % b.created_at.replace("T", " "))
+        if self.vtrack is not None and not self._written and (
+                self.cuts or self.gain_change()):
+            text += "\n畫面上還沒寫入的調整（標好的區間、音量）也會清掉。"
+        dpg.set_value("undo_text", text)
+
+    def do_undo(self):
+        dpg.hide_item("win_undo")
+        it, b = self.item, self._undo_sel
+        if b is None or it is None or b.device_path != it.device_path:
+            return
+        self._restore_sel = b
+        self.do_restore_selected()
+
+    def undo_pick_file(self):
+        dpg.hide_item("win_undo")
+        self.pick_backup_file()
+
     def verify_selected(self):
         bi = self._restore_sel
         if bi is None:
@@ -4881,6 +6602,8 @@ class App(object):
             self.log("沒有連上裝置。")
             return
         dpg.hide_item("win_restore")
+        if self.player is not None:
+            self.player.pause()     # ffplay 開著音軌的話，等一下換不掉暫存檔
         device = self.device
         stage = self.stage_dir
 
@@ -4893,6 +6616,7 @@ class App(object):
             self.log("備份內容核對通過，開始推回手機。")
 
             class _Target(object):
+                used_bytes = None
                 device_path = bi.device_path
                 quality_dir = bi.quality_dir
                 cid = bi.cid
@@ -4900,7 +6624,8 @@ class App(object):
                 def remote_files(self):
                     return [f["rel"] for f in bi.files]
 
-            report = device.push_cache(out, _Target(),
+            target = _Target()
+            report = device.push_cache(out, target,
                                        rels=[f["rel"] for f in bi.files],
                                        progress=self._mk_progress("推送 "))
             bad = [r for r in report if not r[3]]
@@ -4912,6 +6637,7 @@ class App(object):
             # 手機上換回備份那一版了，本機暫存要跟著回到同一版，不然下次
             # 載入會因為對不上而整支重拉。直接把解出來的內容搬過去最省事。
             local = stage / bi.device_path.rsplit("/", 1)[-1]
+            self.drop_measure(local)
             shutil.rmtree(local, ignore_errors=True)
             shutil.move(str(out), str(local))
             mirror = {}
@@ -4930,10 +6656,22 @@ class App(object):
                     device.force_stop(bi.package)
                 except DEV.AdbError:
                     pass
+            # 備份如果是剪過的版本，尾端一樣有補的 0
+            self._free_space(device, target,
+                             [r[0].rsplit("/", 1)[-1] for r in report])
+            for it in self.items:
+                if it.device_path == bi.device_path:
+                    it.used_bytes = target.used_bytes
             self.progress(1.0, "完成")
             return bi
 
         def done(_):
+            # 載入過的狀態是還原前那一版的，不能接著用
+            self._sessions.pop(bi.device_path, None)
+            if self.item is not None and self.item.device_path == bi.device_path:
+                self.unload_video()
+                self.show_selection()
+            self.rebuild_library()
             self.log("已還原到手機。")
             self.progress(0.0, "")
 
@@ -5017,7 +6755,7 @@ class App(object):
             if dpg.does_item_exist("lib_filter") else ""
 
         for tag in ("root", "dlg_backup_dir", "dlg_backup_file", "win_restore",
-                    "win_confirm", "win_help", "win_env", "win_log", "win_wifi",
+                    "win_undo", "win_confirm", "win_help", "win_env", "win_log", "win_wifi",
                     "dlg_tool_zip", "win_usb",
                     "pop_dev",
                     "pop_backup", "pop_settings", "pop_help", "preview_tex",
@@ -5186,9 +6924,12 @@ class App(object):
             except Exception:
                 pass
             save_config(self.cfg)
+            if self._meter is not None:
+                self._meter.close()
             if self.player is not None:
                 self.player.shutdown()
             self.scrub.shutdown()
+            shutil.rmtree(self._gain_dir(), ignore_errors=True)
             dpg.destroy_context()
 
 
@@ -5201,11 +6942,14 @@ HELP_TEXT = """這個工具直接在 B站 的緩存檔上動刀，所以產物�
    「外擴」會寧可多切掉一點正片，「內縮」會寧可殘留一點廣告。
    音訊可以精確切（約 23 毫秒），所以音畫不會飄。
 
-2. 手機容量不會變少
+2. 空間會省下來，但 App 顯示的大小和時長不會變
    實測 B站 App 只要發現檔案比它資料庫裡記的小，就判定下載不完整、
    跑去向 CDN 續傳 —— 而那些網址早就過期了，結果就是永遠卡在「正在緩衝」。
-   所以剪掉多少位元組，就在檔尾補一個同樣大的 free box 回去。
-   廣告是真的被移除了（時間軸連續接起來），但檔案大小一模一樣。
+   所以剪掉多少位元組，就在檔尾補一段同樣長的 0，檔案大小一模一樣。
+   寫回手機之後，工具會再讓那段 0 不占空間。實際占用看清單上的大小，
+   或右邊的「手機占用」；App 裡顯示的大小和時長是它自己記的，改不到。
+   以前剪過的影片，選它之後按右邊的「省空間」就可以補做。
+   用別的方式把檔案複製到其他地方，那段 0 可能會重新占空間。
 
 3. 不能用 ffmpeg 重新封裝
    試過了，即使完全不剪，只是讓 ffmpeg 重封一次容器，App 就不認。
@@ -5224,6 +6968,13 @@ HELP_TEXT = """這個工具直接在 B站 的緩存檔上動刀，所以產物�
    備份不見了也還是可以繼續剪，只是回不去而已 —— 不需要重新下載。
    注意：如果你在 App 裡把這支影片刪掉了，光把檔案放回去是沒用的 ——
    B站 的資料庫裡沒有那筆記錄，要先在 App 裡重新下載。
+
+6. 調音量不一定調得到目標
+   調的是音軌裡每一格的音量值，不重新壓縮。平均很小聲、但有些瞬間已經很大聲
+   的影片，再往上調只會把大小聲壓平，所以會停在目標之前；幾乎沒有聲音的影片
+   最多加 30 dB。設好的預設目標會自動帶入每支影片，但還是要各自按一次寫入。
+   調過的那支不會再自動帶入預設，免得大聲的地方一壓再壓。
+   「小聲段落」可以個別加大，但段落裡的底噪和短暫停頓也會一起變大。
 """
 
 
@@ -5347,4 +7098,5 @@ def main():
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

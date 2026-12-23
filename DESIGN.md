@@ -234,7 +234,7 @@ The system lives in one file, `bili_look.py`. Colours, the type scale, font role
 A cool paper ground, a printed green grid, near-black ink, and a single vermilion that is rationed.
 
 ### Primary
-- **Vermilion (Cinnabar Seal Red)** (`vermilion`): reserved for exactly two things. (1) What will be removed: the strike on the timeline, its 「刪 xx.x s」 label, the tick at the head of each committed cut-list row, and the inspector's changed figures (新長, 移除). (2) Irreversible actions: 備份並寫入手機, 還原到手機, and 備份並寫入 in the confirm dialog. `vermilion-deep` is its hover; a darker press value lives only inside the write button theme.
+- **Vermilion (Cinnabar Seal Red)** (`vermilion`): reserved for exactly two things. (1) What will be removed: the strike on the timeline, its 「刪 xx.x s」 label, the tick at the head of each committed cut-list row, and the inspector's changed figures (新長, 移除). (2) Irreversible actions: 備份並寫入手機, 還原到手機, and 備份並寫入 / 確定還原 in the confirm dialogs. `vermilion-deep` is its hover; a darker press value lives only inside the write button theme.
 - **Vermilion Pale** (`vermilion-pale`): the tint of grid cells that will be removed, under the strike.
 
 ### Secondary
@@ -343,7 +343,27 @@ Square, flat, honest about consequence.
 - **Used for:** 原片 / 成品 and 外擴 / 內縮.
 
 ### Chips
-- **Device chip:** paper-shade, borderless, with a status-green square before the device name.
+- **Device chip:** paper-shade, borderless, with a status-green square before the device name. The square is hollow when no phone is reachable, and a dropped phone reads 已斷線 · name.
+
+### Connection Notice (top of the cache list)
+Whenever the phone cannot be used, the space above the list says what is wrong and offers the next step: a bold title, at most one small line, then full-width outline buttons (用 Wi-Fi 連線…, USB 怎麼接…, 看怎麼開…, 補上設定…). It is gone once the list has something to show.
+- The connection is checked every few seconds. After two misses the phone counts as dropped. With a video loaded, the list and marked passages stay, phone actions are disabled, and the same phone coming back resumes by itself. A different phone is never adopted on its own.
+- The USB dialog opens when its state changes, when the user presses 重新掃描手機, or from the notice button. Closing it never leaves the user without a way back.
+- An empty phone is a state, not an error: no message window pops up.
+
+### Wi-Fi Window
+One row per phone, all the same height: name and IP over one small status line on the left, actions right-aligned. The main action (ink) is always the last column, 清除配對 (flat) is the column before it.
+- **Confirm in the row.** 清除配對 turns its own row into a one-line consequence plus 清除 / 取消. Use this for small, recoverable actions inside a window instead of opening a second window.
+- **One job at a time.** The pressed button reads 連線中…, every other action is disabled, and 取消 appears with the status line.
+- The QR section is folded behind 配對新手機 once any phone has been paired; manual entry is always folded.
+- Height follows the content and is capped to the main window; the rest scrolls.
+- **Remote phones share the list.** A phone known only through Tailscale is an ordinary row (「Tailscale 遠端連線」 + 連線). The folded VPN section holds one bold line saying what to do now, then the 電腦 and 手機 steps side by side (a finished side reads 「電腦（完成）」) and the 連線 steps under them, never a second list. Other VPNs get their own short steps last, pointing to manual entry. A phone that is also on the local network is listed once, as local.
+
+### Phone Setup Steps
+Steps on the phone are numbered, name the exact menu path, and follow the 手機廠牌 combo above them. A phone on USB sets the brand by itself; the combo is the way out when it is wrong or unknown. Every set of steps ends with what to search for in the phone's settings. The Wi-Fi window unfolds them only until a phone has been paired.
+
+### Interface Copy
+One sentence has one job. Keep a sentence only if the user would do something different after reading it; how it works belongs in the README. Title says the state, the small line says the next step, and the button names the action, so none repeats another. No dashes (——). Use 通訊埠 and the exact names on the phone screen (「無線偵錯」, 「使用配對碼配對裝置」).
 
 ### Inputs / Fields
 - **Search:** paper-shade field with a paper-crease border; brightens toward near-white when active.
@@ -358,6 +378,38 @@ Fixed furniture per row: two-line title in body, then numerals for duration, qua
 ### Inspector Key-Value
 Muted-ink label left, value right-aligned; numbers in numeral-value. 新長 and 移除 turn vermilion once there is a cut, because they describe what will be removed.
 
+### Volume Block (inspector)
+Sits above 吸附方向. Top to bottom: a key-value row carrying the loudness or the change (`約 -32.3 → -30.0 LUFS`), a stepper (−, value, +), a way back, one small status line, and a pair of half-width ghost buttons: 小聲段落 n and 設為預設.
+- **Always adjustable.** There is no mode to switch on first. The stepper reads 現在 while the video keeps its own volume and 目標 once it has been changed.
+- **Way back.** With no default set it is one ghost button, 回復原音量. Once a default exists it is a 原音量 / 預設 -18.0 segment; neither side is inked when the target is something else.
+- **Default.** 設為預設 stores the current choice (原音量 is a valid default); disabled and reworded to 已是預設 when it already is. A video whose volume was already written does not take the default again.
+- Figures stay ink. Volume removes nothing, so it never turns vermilion.
+- 成品 plays the adjusted sound and 原片 the original. A change made while playing is heard within a moment.
+
+**The No Waiting Rule.** Long analysis never blocks a control. Show a sampled estimate at once, marked 約, refine it in the background, and say 不用等. Switching videos does not cancel it, results are kept on disk, and a write that starts early waits inside its own progress bar.
+
+### After a Cut Is Written
+The timeline on screen is the version before the cut, so the inspector's actions are replaced by one sentence and an ink button, 載入寫好的版本. A volume-only write leaves the timeline valid and keeps the normal actions.
+
+### Quiet Passages
+Passages still well below the target are 4px `ink-disabled`-grey strips on the bottom of the cell band; once raised they become 8px and muted ink, hover turns them ink, and a click jumps there and opens the list. The list borrows the cut list's pane (same header, row height and rules) instead of a window, so playback stays reachable; 回到移除區段 in its header, the inspector button, or marking 起 / 迄 returns it. Row: time (jump), length (dropped when narrow), loudness and result, −, amount, +, 補到目標. A passage that cannot get louder says 到頂了 and disables +, never accepting a press that does nothing. 回復原音量 clears these too.
+
+### Phone Space
+「大小」 is the file size and never changes; 「手機占用」 in the inspector, and the size in each cache list row, is what the file really occupies. Space is freed automatically after every write, reported in one log line, and never asks. Only a video cut earlier and not yet freed shows, before it is loaded, a sentence, a ghost 省空間（約 754.0 MB） button and a flat 所有剪過的影片一起省空間. The amount is looked up in the background, so the block appears when known and nothing waits for it. It is lossless and removes nothing, so it is never vermilion and has no confirm dialog; the sentence says the B站 app will be closed.
+
+### Two Jobs in One Progress Bar
+The footer has one progress bar. A single job labels it with the step and the bytes (`電腦下載 video.m4s  200 MB / 1.4 GB`). When a batch runs two steps at once (全部代下載 pushes one video while the next downloads), the bar shows the whole batch and the label names each running step with its position and percent, separated by a full-width space: `下載 2/5 45%　推到手機 1/5 80%`. Their log lines interleave, so each indented line starts with 第 n 支：. A batch of one keeps the single-job label and log.
+
+A job that keeps the B站 app closed (代下載) ends every label with `　完成前別開 B站`, because the app resumes its own downloads as soon as it opens and would fight the job. The inspector sentence says the same before the button is pressed. The gap between two steps reads 準備中, never a bare warning. When the job ends the app is fully stopped and then opened for the user (a running app keeps its old download state and never notices the files), on the page that shows the result (離線緩存) when it can be reached, and the closing log line says the app can be used again; a batch where everything failed says so too.
+
+### Per-Video Status in the Cache List
+A video that has not finished downloading does not explain itself in the list; its row ends with one line, 可代下載, in `status-ok` bold (it is something you can do, the same green as 已載入). While 代下載 runs, that same line becomes the video's own state, so the row height never changes: 排隊中 (muted ink), 電腦下載 45% or 推到手機 80% (ink, small) with a 3px ink bar on a paper-crease trough to its right, 核對 md5 with a full bar, then 代下載好了 (`status-ok` bold) or 代下載失敗 (ink bold, never red). The label column is as wide as 電腦下載 100%, so the bar does not move as the number grows. If the batch stops part-way, unfinished rows return to 可代下載. The footer still carries the whole batch, and the inspector of a finished video says what to do next instead of offering the same download again.
+
+While the job keeps the app closed, it also watches the phone every two seconds: if B站 is opened anyway it is closed again and the log says why. After pushing, a file the app touched (md5 differs) is pushed again, up to three tries, before the video is marked failed.
+
+### Undo from the Inspector
+A video that has been changed carries a ghost 還原備份… button below the write actions (and below 載入寫好的版本). It never acts directly: it opens 確認還原, which lists only this video's backups oldest first with the oldest selected, says what each write did, states what will be lost, and puts vermilion only on 確定還原. With no backup found, that button is disabled and 瀏覽其他檔案… appears.
+
 ### Ink Well Preview
 The frame letterboxed in `ink-well` with an ink border; a translucent dark tag in the lower right reads 原生 / 顯示 / 縮放 in on-well colours.
 
@@ -369,6 +421,7 @@ The frame letterboxed in `ink-well` with an ink border; a translucent dark tag i
 - **Label:** 「刪 xx.x s」 in vermilion (刪 bold, the number in numerals) on a paper knockout, centred over the strike near the top of the band. It is drawn after the playhead so the playhead never strikes through it. Labels that would overlap the previous one are skipped.
 - **Playhead:** a 2px ink line with a 12 x 8 ink head sitting on the bottom of the ruler band.
 - **Marks:** 起 and 迄 as 1px ink verticals with bold labels in the mark band; a 2px ink bar spans a pending range.
+- **Loudness marks:** solid ink bars, 4px wide, standing on the bottom of the cell band at the loudest (0.6 of the band) and quietest (0.25) three seconds; height says which is which, never colour. Name and LUFS sit in the mark band in muted ink on a paper knockout, with `→` and the adjusted figure while the volume is changed. The label goes right of its bar, left if blocked, and is dropped if neither fits. Hover turns it ink; a click jumps there. Drawn only once the whole track is measured, and never inside a passage marked for removal.
 - **Ruler:** major ticks 8px with numerals, minor ticks 4px at reduced alpha, growing upward from the cell band.
 - **Foot line:** a one-line explanation in small muted ink (cut points land on grid lines, snap direction, audio ±23 ms), truncated to fit.
 

@@ -65,6 +65,9 @@ DEFAULTS = {
     "snap": "outer",
     "volume": 70,
     "audio_offset_ms": 0,
+    # 音量的預設目標（LUFS）：載入影片時自動帶入，每支一樣大聲，連續播放才不會
+    # 忽大忽小。None = 維持原音量
+    "gain_default": None,
     "force_stop_after_write": True,
     "window": None,
     "window_dpi": None,
@@ -80,6 +83,8 @@ DEFAULTS = {
     "wifi_models": {},
     # IP -> guid：自己試埠號找到的手機只知道 IP，靠這個對回是哪支配對過的手機
     "wifi_guids": {},
+    # 手機設定的步驟照哪個廠牌寫（使用者選的；USB 認得出廠牌時以認到的為準）
+    "phone_brand": "",
 }
 
 
@@ -89,6 +94,10 @@ def load_config():
         cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         pass
+    # 舊設定：開關 + 目標，現在合成一個預設目標
+    on, target = cfg.pop("gain_on", False), cfg.pop("gain_target", None)
+    if on and cfg["gain_default"] is None:
+        cfg["gain_default"] = target
     return cfg
 
 

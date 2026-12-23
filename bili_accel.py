@@ -399,15 +399,43 @@ def device_leftovers(device, qdir):
     return names
 
 
-def accelerate(device, item, work_dir, progress=None, log=None):
+class Fetched(object):
+    """電腦上已經下載好、核對過 md5，還沒推回手機的一支。"""
+
+    def __init__(self, item, streams, local_dir, download_s):
+        self.item = item
+        self.streams = streams
+        self.local_dir = local_dir
+        self.download_s = download_s
+        self.total = sum(s.size for s in streams)
+
+
+def discard(job_or_dir, streams=None):
+    """刪掉電腦上暫放的檔案（推完、失敗或取消都要刪）。"""
+    if isinstance(job_or_dir, Fetched):
+        local_dir, streams = job_or_dir.local_dir, job_or_dir.streams
+    else:
+        local_dir = job_or_dir
+    for s in streams or ():
+        for p in (local_dir / s.name, local_dir / (s.name + ".part")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    try:
+        local_dir.rmdir()
+    except OSError:
+        pass
+
+
+def fetch(device, item, work_dir, progress=None, log=None):
     """
-    幫一支沒下載完的緩存把檔案下載好、推回手機。
-    回傳 {"bytes": 總位元組, "download_s": 秒, "push_s": 秒}。
+    代下載的前半段：在電腦上把這支的檔案下載好、核對 md5，回傳 Fetched。
+    會先關掉 App，手機才不會跟電腦搶著下載。失敗就把電腦上的檔案刪掉再丟錯。
     progress(done, total, label)；log(text)。
     """
     log = log or (lambda s: None)
-    package = item.root.package
-    qdir = _check_path(item)
+    _check_path(item)
 
     streams = read_streams(device, item)
     left = url_life(streams)
@@ -423,80 +451,138 @@ def accelerate(device, item, work_dir, progress=None, log=None):
         log("  下載網址還有 %d 分鐘過期。" % (left // 60))
 
     # 先關 App：手機就不會跟電腦搶著下載，也不會再寫暫存檔
-    device.force_stop(package)
+    device.force_stop(item.root.package)
     log("  已經關掉 B站 App（等於暫停手機上的下載）。")
 
     local_dir = Path(work_dir) / ("accel_%s" % item.cid)
-    done_before = [0]
+    done_before = 0
     dl_s = 0.0
     try:
         for s in streams:
-            start = done_before[0]
-
-            def sub(done, _t, start=start, s=s):
+            def sub(done, _t, start=done_before, s=s):
                 if progress:
                     progress(start + done, total, "電腦下載 %s" % s.name)
 
             took = download(s, local_dir / s.name, progress=sub, log=log)
             dl_s += took
-            done_before[0] += s.size
+            done_before += s.size
             log("  %s 下載完（%.0f 秒，%s/s），md5 核對相符。"
                 % (s.name, took, _fmt(s.size / max(took, 0.1))))
+    except BaseException:
+        discard(local_dir, streams)
+        raise
+    return Fetched(item, streams, local_dir, dl_s)
 
-        # 下載期間使用者可能又打開了 App：推之前再關一次
-        device.force_stop(package)
-        junk = device_leftovers(device, qdir)
-        if junk:
-            device.shell("rm -f %s" % " ".join(
-                "%s/%s" % (qdir, n) for n in junk), timeout=60)
-            log("  刪掉手機上下載到一半的暫存檔：%s" % "、".join(junk))
 
+# 推完核對 md5 不符時重推幾次（使用者中途打開了 App，App 把檔案動過）
+PUSH_TRIES = 3
+
+
+def app_running(device, package):
+    """
+    手機上的 B站 有沒有在跑。App 一打開就會自己接著下載沒下載完的緩存
+    （下載在 <package>:download 這個行程），代下載期間它開著就會跟電腦搶。
+    """
+    out = device.shell("ps -A -o NAME", timeout=30)
+    return any(line.strip() == package or line.strip().startswith(package + ":")
+               for line in out.splitlines())
+
+
+def _clear_leftovers(device, qdir, log):
+    junk = device_leftovers(device, qdir)
+    if junk:
+        device.shell("rm -f %s" % " ".join(
+            "%s/%s" % (qdir, n) for n in junk), timeout=60)
+        log("  刪掉手機上下載到一半的暫存檔：%s" % "、".join(junk))
+
+
+def install(device, job, progress=None, log=None):
+    """
+    代下載的後半段：把 fetch 下載好的檔案推回手機、在手機上核對 md5。
+    md5 不符（多半是推的時候 App 被打開、動了檔案）就關 App、清暫存、重推。
+    不管成功失敗，電腦上的檔案最後都會刪掉。
+    回傳 {"bytes": 總位元組, "download_s": 秒, "push_s": 秒}。
+    """
+    log = log or (lambda s: None)
+    item, streams, total = job.item, job.streams, job.total
+    package = item.root.package
+    try:
+        qdir = _check_path(item)
+        todo = list(streams)
         t0 = time.time()
-        pushed = [0]
-        for s in streams:
-            start = pushed[0]
+        for attempt in range(1, PUSH_TRIES + 1):
+            # 下載期間使用者可能又打開了 App：推之前再關一次
+            device.force_stop(package)
+            _clear_leftovers(device, qdir, log)
 
-            def sub(done, _t, _label, start=start, s=s):
-                if progress:
-                    progress(start + done, total, "推到手機 %s" % s.name)
+            size = sum(s.size for s in todo)
+            pushed = 0
+            for s in todo:
+                def sub(done, _t, _label, start=pushed, s=s):
+                    if progress:
+                        progress(start + done, size, "推到手機 %s" % s.name)
 
-            device.push_file(local_dir / s.name, "%s/%s" % (qdir, s.name),
-                             progress=sub, label=s.name)
-            pushed[0] += s.size
-        remote = ["%s/%s" % (qdir, s.name) for s in streams]
-        device.shell("chmod 666 %s" % " ".join(remote), timeout=30)
+                device.push_file(job.local_dir / s.name,
+                                 "%s/%s" % (qdir, s.name),
+                                 progress=sub, label=s.name)
+                pushed += s.size
+            remote = ["%s/%s" % (qdir, s.name) for s in todo]
+            device.shell("chmod 666 %s" % " ".join(remote), timeout=30)
+
+            if progress:
+                progress(size, size, "在手機上核對 md5")
+            got = device.md5s(remote)
+            bad = [s for s, r in zip(todo, remote) if got.get(r) != s.md5]
+            if not bad:
+                break
+            names = "、".join(s.name for s in bad)
+            if attempt == PUSH_TRIES:
+                raise AccelError("推了 %d 次，手機上的 %s md5 還是不符。代下載期間 "
+                                 "B站 一直被打開的話會這樣：先別開它，再代下載一次。"
+                                 % (PUSH_TRIES, names))
+            opened = app_running(device, package)
+            log("  手機上的 %s md5 不符%s，重新推一次。"
+                % (names, "（B站 被打開了，動到了檔案）" if opened else ""))
+            todo = bad
         push_s = time.time() - t0
-
-        if progress:
-            progress(total, total, "在手機上核對 md5")
-        got = device.md5s(remote)
-        for s, r in zip(streams, remote):
-            if got.get(r) != s.md5:
-                raise AccelError("手機上的 %s md5 不符（%s），App 會重新下載它。"
-                                 % (s.name, got.get(r) or "讀不到"))
         log("  推到手機（%.0f 秒），手機上重算 md5 也相符。" % push_s)
     finally:
-        for s in streams:
-            for p in (local_dir / s.name, local_dir / (s.name + ".part")):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-        try:
-            local_dir.rmdir()
-        except OSError:
-            pass
-    return {"bytes": total, "download_s": dl_s, "push_s": push_s}
+        discard(job)
+    return {"bytes": total, "download_s": job.download_s, "push_s": push_s}
+
+
+def accelerate(device, item, work_dir, progress=None, log=None):
+    """幫一支沒下載完的緩存把檔案下載好、推回手機（fetch 接 install）。"""
+    job = fetch(device, item, work_dir, progress=progress, log=log)
+    return install(device, job, progress=progress, log=log)
+
+
+# 離線緩存頁。網址路由（bilibili://offline/cache/...）只在 App 內部用，從外面
+# 開會 unable to resolve；直接開這個 Activity 可以（2026-12 國際版實測，
+# 會落在「離線緩存」頁，上面是正在緩存、下面是已緩存）。
+OFFLINE_ACTIVITY = "tv.danmaku.bili.ui.videodownload.VideoDownloadListActivity"
 
 
 def open_app(device, package):
     """
-    把 App 打開，讓使用者去「下載中」按繼續。
-    離線緩存頁的路由（bilibili://offline/cache/...）只在 App 內部用，
-    從外面 am start 會 unable to resolve，所以只能開主畫面。
+    把 App 打開到離線緩存頁，讓使用者看到代下載好的影片。
+    開不了（App 改版換了名字之類）就開主畫面。回傳 True 表示開的是離線緩存頁。
+
+    一定要先完全關掉：App 的下載行程（<package>:download）可能還留著推檔案
+    之前的狀態，直接開的話它不會重讀，代下載好的那幾支不會變成「已緩存」
+    （2026-12 實測：關掉再開才會判定完成）。
     """
+    device.force_stop(package)
+    try:
+        out = device.shell("am start -n %s/%s" % (package, OFFLINE_ACTIVITY),
+                           timeout=30)
+        if "Error" not in out and "Exception" not in out:
+            return True
+    except DEV.AdbError:
+        pass
     device.shell("monkey -p %s -c android.intent.category.LAUNCHER 1"
                  % package, timeout=30)
+    return False
 
 
 def _fmt(n):
