@@ -393,6 +393,9 @@ Passages still well below the target are 4px `ink-disabled`-grey strips on the b
 ### Phone Space
 「大小」 is the file size and never changes; 「手機占用」 in the inspector, and the size in each cache list row, is what the file really occupies. Space is freed automatically after every write, reported in one log line, and never asks. Only a video cut earlier and not yet freed shows, before it is loaded, a sentence, a ghost 省空間（約 754.0 MB） button and a flat 所有剪過的影片一起省空間. The amount is looked up in the background, so the block appears when known and nothing waits for it. It is lossless and removes nothing, so it is never vermilion and has no confirm dialog; the sentence says the B站 app will be closed.
 
+### Writing Back
+Writing is one button whichever way the file gets to the phone. Cut files are assembled on the phone (`手機組檔 video.m4s  200 MB / 1.4 GB` in the footer) and the rest is pushed (`推送 …`). If assembling fails it switches to a full push by itself: no dialog, no question, one log line per file with the reason. The result is the same, only slower, so it is not an error.
+
 ### Two Jobs in One Progress Bar
 The footer has one progress bar. A single job labels it with the step and the bytes (`電腦下載 video.m4s  200 MB / 1.4 GB`). When a batch runs two steps at once (全部代下載 pushes one video while the next downloads), the bar shows the whole batch and the label names each running step with its position and percent, separated by a full-width space: `下載 2/5 45%　推到手機 1/5 80%`. Their log lines interleave, so each indented line starts with 第 n 支：. A batch of one keeps the single-job label and log.
 

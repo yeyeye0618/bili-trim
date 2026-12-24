@@ -40,6 +40,7 @@ import numpy as np
 import dearpygui.dearpygui as dpg
 
 import bili_accel as ACC
+import bili_assemble as ASM
 import bili_backup as BK
 import bili_config as CFG
 import bili_device as DEV
@@ -3674,14 +3675,14 @@ class App(object):
 
         threading.Thread(target=body, name="查占用", daemon=True).start()
 
-    def _free_space(self, device, item, known):
+    def _free_space(self, device, item, known, saved=0):
         """
         寫回手機之後（工作執行緒裡）順手做。省不到不算寫入失敗，影片照樣能播；
-        只有檔案停在變短的狀態才要跳出來講。
+        只有檔案停在變短的狀態才要跳出來講。saved 是在手機上組檔時已經省下的。
         """
         self.progress(1.0, "省空間")
         try:
-            saved = SPACE.free(device, item, known=known)
+            saved += SPACE.free(device, item, known=known)
             SPACE.fill_usage(device, [item])
             if saved:
                 self.log("省空間：剪掉的部分不再占用手機，少占 %s。"
@@ -6363,7 +6364,7 @@ class App(object):
             self.log("備份成 %s" % dest)
             man = BK.create(local, dest, item=item,
                             extra=did,
-                            progress=self._mk_progress("備份 "))
+                            progress=self._mk_progress())
             self.log("備份完成（%s，%d 個檔案）"
                      % (fmt_bytes(dest.stat().st_size), len(man["files"])))
 
@@ -6437,9 +6438,19 @@ class App(object):
                 if gain_path != tried:
                     self._remove_quiet(gain_path)   # 這次才做的，用完就丟
 
-            # 3) 推回手機
-            report = device.push_cache(out, item, rels=changed,
-                                       progress=self._mk_progress("推送 "))
+            # 3) 放回手機：剪過的檔案在手機上用原檔組，組不成的和其他小檔用推的。
+            # 調過音量的音軌整條都改過，只能推
+            report, saved = [], 0
+            if snap:
+                recipes = {"%s/video.m4s" % q_name: ASM.Recipe(vplan, v_new, v_info)}
+                if not gain_path:
+                    recipes["%s/audio.m4s" % q_name] = ASM.Recipe(aplan, a_new, a_info)
+                report, saved = ASM.install(device, item, recipes, log=self.log,
+                                            progress=self._mk_progress())
+            rest = [r for r in changed if r not in [x[0] for x in report]]
+            if rest:
+                report += device.push_cache(out, item, rels=rest,
+                                            progress=self._mk_progress())
             bad = [r for r in report if not r[3]]
             for rel, mine, theirs, ok in report:
                 self.log("  %-16s 本機 %s / 裝置 %s  %s"
@@ -6481,7 +6492,7 @@ class App(object):
                 except DEV.AdbError as e:
                     self.log("關閉 App 失敗（不影響結果）：%s" % e)
             self._free_space(device, item,
-                             [r[0].rsplit("/", 1)[-1] for r in report])
+                             [r[0].rsplit("/", 1)[-1] for r in report], saved)
             self.progress(1.0, "完成")
             return dest
 
@@ -6840,7 +6851,7 @@ class App(object):
             target = _Target()
             report = device.push_cache(out, target,
                                        rels=[f["rel"] for f in bi.files],
-                                       progress=self._mk_progress("推送 "))
+                                       progress=self._mk_progress())
             bad = [r for r in report if not r[3]]
             for rel, mine, theirs, ok in report:
                 self.log("  %-16s %s" % (rel, "相符" if ok else "不符！"))
