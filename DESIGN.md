@@ -182,13 +182,9 @@ components:
     height: "28px"
   timeline-cells:
     backgroundColor: "{colors.paper}"
-    height: "50px"
+    height: "60px"
   timeline-band:
     height: "26px"
-  timeline-foot:
-    textColor: "{colors.ink-muted}"
-    typography: "{typography.small}"
-    height: "22px"
   strike-cells:
     backgroundColor: "{colors.vermilion-pale}"
   strike-label:
@@ -234,7 +230,7 @@ The system lives in one file, `bili_look.py`. Colours, the type scale, font role
 A cool paper ground, a printed green grid, near-black ink, and a single vermilion that is rationed.
 
 ### Primary
-- **Vermilion (Cinnabar Seal Red)** (`vermilion`): reserved for exactly two things. (1) What will be removed: the strike on the timeline, its 「刪 xx.x s」 label, the tick at the head of each committed cut-list row, and the inspector's changed figures (新長, 移除). (2) Irreversible actions: 備份並寫入手機, 還原到手機, and 備份並寫入 / 確定還原 in the confirm dialogs. `vermilion-deep` is its hover; a darker press value lives only inside the write button theme.
+- **Vermilion (Cinnabar Seal Red)** (`vermilion`): reserved for exactly two things. (1) What will be removed: the strike on the timeline, its 「刪 1 分 45 秒」 label, the tick at the head of each committed cut-list row, and the inspector's changed figures (新長, 移除). (2) Irreversible actions: 備份並寫入手機, 還原到手機, and 備份並寫入 / 確定還原 in the confirm dialogs. `vermilion-deep` is its hover; a darker press value lives only inside the write button theme.
 - **Vermilion Pale** (`vermilion-pale`): the tint of grid cells that will be removed, under the strike.
 
 ### Secondary
@@ -299,7 +295,7 @@ Three fixed columns between a top bar and a footer, all in logical px through `p
 - **Inspector** (324px, right, paper-shade fill): 這一支 heading, title, key-value rows (作者, cid, 畫質, 原長, 新長, 移除, 視訊, 音訊, fragment), 吸附方向 segment, the write action, a ghost action and the cost note.
 - **Footer** (30px): tool versions and cache state on the left, the latest message and 訊息 on the right; opened by a 2px ink rule.
 
-Columns are separated by 1px paper-crease rules. Timeline bands from top: ruler 28, cells 50, mark band 26, description 22. Cut list: header 30, rows 36, sized for header plus three rows before it scrolls.
+Columns are separated by 1px paper-crease rules. Timeline bands from top: ruler 28, cells 60, mark band 26, scrollbar 14. Cut list: header 30, rows 36, sized for header plus three rows before it scrolls.
 
 Spacing rhythm: item spacing 7, cell padding 12 x 6, window padding 16 x 13, bar and footer padding 20; hairline 1.
 
@@ -392,7 +388,7 @@ Sits above 吸附方向. Top to bottom: a key-value row carrying the loudness or
 The timeline on screen is the version before the cut, so the inspector's actions are replaced by one sentence and an ink button, 載入寫好的版本. A volume-only write leaves the timeline valid and keeps the normal actions.
 
 ### Quiet Passages
-Passages still well below the target are 4px `ink-disabled`-grey strips on the bottom of the cell band; once raised they become 8px and muted ink, hover turns them ink, and a click jumps there and opens the list. The list borrows the cut list's pane (same header, row height and rules) instead of a window, so playback stays reachable; 回到移除區段 in its header, the inspector button, or marking 起 / 迄 returns it. Row: time (jump), length (dropped when narrow), loudness and result, −, amount, +, 補到目標. A passage that cannot get louder says 到頂了 and disables +, never accepting a press that does nothing. 回復原音量 clears these too.
+Passages still well below the target are 4px `ink-disabled`-grey strips on the bottom of the cell band, under a darker waveform; once raised they become 8px and muted ink, hover turns them ink, and a click jumps there and opens the list. The list borrows the cut list's pane (same header, row height and rules) instead of a window, so playback stays reachable; 回到移除區段 in its header, the inspector button, or marking 起 / 迄 returns it. Row: time (jump), length (dropped when narrow), loudness and result, −, amount, +, 補到目標. A passage that cannot get louder says 到頂了 and disables +, never accepting a press that does nothing. 回復原音量 clears these too.
 
 ### Phone Space
 「大小」 is the file size and never changes; 「手機占用」 in the inspector, and the size in each cache list row, is what the file really occupies. Space is freed automatically after every write, reported in one log line, and never asks. Only a video cut earlier and not yet freed shows, before it is loaded, a sentence, a ghost 省空間（約 754.0 MB） button and a flat 所有剪過的影片一起省空間. The amount is looked up in the background, so the block appears when known and nothing waits for it. It is lossless and removes nothing, so it is never vermilion and has no confirm dialog; the sentence says the B站 app will be closed.
@@ -418,14 +414,16 @@ The frame letterboxed in `ink-well` with an ink border; a translucent dark tag i
 - **Removed cells:** tinted vermilion-pale.
 - **Strike:** a 3px vermilion bar across the middle of the cell band with vertical end hooks about 0.42 of the band height. Hovering or dragging an end turns that hook ink and doubles its width: that is where it can be dragged.
 - **Narrow strike:** under about 1.2 times the hook height in width, the bar and hooks become one solid vermilion block; zoom in to see the strike.
-- **Label:** 「刪 xx.x s」 in vermilion (刪 bold, the number in numerals) on a paper knockout, centred over the strike near the top of the band. It is drawn after the playhead so the playhead never strikes through it. Labels that would overlap the previous one are skipped.
+- **Label:** 「刪 1 分 45 秒」 in vermilion (刪 bold, the number in numerals) on a paper knockout, centred over the strike near the top of the band. It is drawn after the playhead so the playhead never strikes through it. Labels that would overlap the previous one are skipped.
 - **Playhead:** a 2px ink line with a 12 x 8 ink head sitting on the bottom of the ruler band. Hovering or dragging widens the line and head, as with the strike's hooks.
 - **Cursor:** Windows' horizontal resize cursor (標準水平調整) wherever a press starts resizing a cut or moving the playhead (strike ends, playhead line, the whole ruler) and throughout that drag. Everything else, panning and moving a whole cut included, keeps the arrow.
 - **Drag zones:** the ruler scrubs the playhead from wherever it is pressed; so does the playhead line itself. Empty cells and the scroll thumb pan a zoomed view; when the whole video is in view there is nothing to pan, so dragging empty cells scrubs too. Strike ends and bodies edit the cut and win over the playhead line at the ends. Scrubbing pauses playback and resumes on release, and scrolls the view when dragged past either side. A press that does not move is a click: jump there.
 - **Marks:** 起 and 迄 as 1px ink verticals with bold labels in the mark band; a 2px ink bar spans a pending range.
-- **Loudness marks:** solid ink bars, 4px wide, standing on the bottom of the cell band at the loudest (0.6 of the band) and quietest (0.25) three seconds; height says which is which, never colour. Name and LUFS sit in the mark band in muted ink on a paper knockout, with `→` and the adjusted figure while the volume is changed. The label goes right of its bar, left if blocked, and is dropped if neither fits. Hover turns it ink; a click jumps there. Drawn only once the whole track is measured, and never inside a passage marked for removal.
+- **Waveform:** the track's loudness as a symmetric waveform centred in the cell band, one value per pixel, under the grid lines: taller is louder, a 1px centre line is silence, nothing at all is not measured yet (the mark band says 正在量聲音 57%). Tone: `ink-disabled` grey; muted ink inside a quiet passage; faded inside a passage marked for removal, so its pale vermilion shows through. The scale is fixed (-50 to -10 LUFS, silent below -60) and shows the adjusted volume, so − / + visibly changes it. It fills in as each part is measured and nothing waits for it. Values are aligned to time, not to the screen, so panning does not shimmer. The user chose this over bars, an area curve, a shade strip and labelled levels.
+- **Loudness marks:** a dot on the upper edge of the waveform at the loudest (solid ink) and quietest (paper with an ink ring) three seconds, judged on the adjusted volume, with a 1px ink line down to its name and LUFS in the mark band (bold, muted ink, paper knockout, `→` and the adjusted figure while the volume is changed). The label is centred under the dot, moves right or left if blocked, and is dropped if nothing fits. Hover enlarges the dot and turns the label ink; a click on the label jumps there. Drawn only once the whole track is measured, and never inside a passage marked for removal.
 - **Ruler:** major ticks 8px with numerals, minor ticks 4px at reduced alpha, growing upward from the cell band.
-- **Foot line:** a one-line explanation in small muted ink (cut points land on grid lines, snap direction, audio ±23 ms), truncated to fit.
+- **No foot line:** the timeline carries no explanatory sentence; the header line says how to move around, and the waveform explains itself.
+- **Lengths of time:** always in units, 4 小時 31 分 39 秒 / 1 分 45 秒 / 52.4 秒 (`fmt_span`; a decimal only under a minute), in the strike label, cut list, quiet list, inspector and confirm dialog. Positions stay clock style, 0:16:35.100.
 
 ### Cut List
 Hand-positioned rows, not a table, because Dear PyGui tables pad rows unpredictably. Columns: tick, 起, 迄, 實際刪, 吸附挪動, 看, 取消; committed rows start with a 3px vermilion tick, the draft row with a crease-coloured tick and ink / ghost short buttons.
