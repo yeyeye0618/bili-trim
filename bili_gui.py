@@ -92,6 +92,7 @@ UI_SCALE = 1.0       # 使用者自己調的字級倍率（設定選單裡的「
 
 # 音量的目標響度（LUFS）可以調的範圍；一級 1.5 dB，跟 AAC 能調的最小單位一樣
 GAIN_MIN, GAIN_MAX, GAIN_STEP = -36.0, -12.0, 1.5
+GAIN_KEEP = "不調，維持原音量"
 GAIN_START = -18.0       # 還沒估出這支的響度就按 − / +：從這裡開始
 
 BASE_FONT_PT = CFG.DEFAULT_FONT_PT
@@ -287,6 +288,16 @@ def fmt_span(t):
     t = int(round(t))
     h, m, sec = t // 3600, t % 3600 // 60, t % 60
     return " ".join("%d %s" % p for p in ((h, "小時"), (m, "分"), (sec, "秒")) if p[0])
+
+
+def gain_choices():
+    """預設響度的選項：不調，再來由大聲到小聲。"""
+    n = int(round((GAIN_MAX - GAIN_MIN) / GAIN_STEP))
+    return [GAIN_KEEP] + [gain_label(GAIN_MAX - i * GAIN_STEP) for i in range(n + 1)]
+
+
+def gain_label(target):
+    return GAIN_KEEP if target is None else "%.1f LUFS" % target
 
 
 def fmt_delta(d):
@@ -1007,9 +1018,27 @@ class App(object):
                           width=px(170), tag="font_combo",
                           default_value=font_label_of(self.cfg["font_pt"]),
                           callback=self.on_font_size)
+            dpg.add_combo(gain_choices(), label="影片預設響度", width=px(170),
+                          tag="gain_def_combo",
+                          default_value=gain_label(self.cfg["gain_default"]),
+                          callback=lambda s, v: self.set_gain_default(v))
+            with dpg.tooltip("gain_def_combo"):
+                dpg.add_text("之後載入的影片自動調到這個響度，每支一樣大聲。\n"
+                             "數字越接近 0 越大聲。")
             dpg.add_checkbox(label="寫入後自動關閉 B站 App",
                              default_value=self.cfg["force_stop_after_write"],
                              callback=self.on_force_stop_toggle)
+        # 右欄「改預設…」開的。不能掛在按鈕上：右欄一重畫按鈕就換掉了
+        with dpg.window(popup=True, show=False, tag="pop_gain",
+                        min_size=(px(280), px(20))):
+            dpg.add_text("之後載入的影片，自動調到：")
+            dpg.add_combo(gain_choices(), tag="gain_def_combo2", width=px(250),
+                          callback=lambda s, v: self.set_gain_default(v))
+            self.font(dpg.add_text("數字越接近 0 越大聲。每支還是可以各別調。",
+                                   color=LOOK.INK_2), "small")
+            b = dpg.add_button(tag="btn_gain_use", height=px(32), width=px(250),
+                               callback=self.on_gain_use)
+            self.theme(b, "ghost")
         with dpg.popup("bar_help", mousebutton=left, tag="pop_help",
                        min_size=(px(220), px(20))):
             dpg.add_menu_item(label="這個工具的限制",
@@ -2545,8 +2574,7 @@ class App(object):
                     and self._gain["job"].loud is not None)),
                 ("btn_gain_dn", not self.busy and self._gain_next(-1) is not None),
                 ("btn_gain_up", not self.busy and self._gain_next(1) is not None),
-                ("btn_gain_def", not self.busy and self._gain is not None
-                 and self._gain["target"] != self.cfg["gain_default"]),
+                ("btn_gain_def", not self.busy and self._gain is not None),
                 ("btn_add_cut", loaded and self.mark_in is not None
                  and self.mark_out is not None),
                 ("btn_mark_in", loaded),
@@ -5128,11 +5156,39 @@ class App(object):
             self.reset_gain()
 
     def on_gain_default(self, *_):
-        """把現在這個設定記成預設，之後載入的影片自動帶入。"""
-        self.cfg["gain_default"] = self._gain["target"]
+        """打開「改預設」的小選單。"""
+        target = self._gain["target"]
+        dpg.set_value("gain_def_combo2", gain_label(self.cfg["gain_default"]))
+        dpg.configure_item("btn_gain_use", show=target != self.cfg["gain_default"],
+                           label="用這支現在的設定：" + (
+                               "原音量" if target is None else "%.1f" % target))
+        # 右欄在視窗最右邊，選單靠右對齊按鈕、開在下面，才不會跑出畫面
+        x, y = dpg.get_item_rect_min("btn_gain_def")
+        w, h = dpg.get_item_rect_size("btn_gain_def")
+        dpg.set_item_pos("pop_gain", [max(int(x + w - px(282)), 0), int(y + h + px(4))])
+        dpg.show_item("pop_gain")
+
+    def on_gain_use(self, *_):
+        dpg.hide_item("pop_gain")
+        self.set_gain_default(gain_label(self._gain["target"]))
+
+    def set_gain_default(self, label):
+        """
+        改預設響度（選單上的字）。正在用舊預設的這支跟著改，馬上看得到、聽得到；
+        自己調過的、寫入過的不動。
+        """
+        new = None if label == GAIN_KEEP else float(label.split()[0])
+        old, g = self.cfg["gain_default"], self._gain
+        self.cfg["gain_default"] = new
         save_config(self.cfg)
-        self.post(self.refresh_inspector)
-        self.post(self.sync_enabled)
+        for tag in ("gain_def_combo", "gain_def_combo2"):
+            dpg.set_value(tag, gain_label(new))
+        self.log("影片預設響度改成「%s」，之後載入的影片會自動帶入。" % gain_label(new))
+        if g is not None and g["target"] == old and not g["last"] and not self.busy:
+            self.set_gain_target(new)
+        else:
+            self.post(self.refresh_inspector)
+            self.post(self.sync_enabled)
 
     def _gain_actions(self, A, W):
         """資訊欄的「音量」：這支會怎麼變、− / +、調回、預設。"""
@@ -5194,16 +5250,14 @@ class App(object):
                                  "兩頭會漸漸變大、變小，不會突然跳。\n"
                                  "段落裡的底噪也會跟著變大。")
                 b = dpg.add_button(
-                    label="已是預設" if g["target"] == default else "設為預設",
+                    label="設預設…" if default is None else "改預設…",
                     tag="btn_gain_def", width=W - px(8) - half, height=px(32),
                     callback=self.on_gain_default)
                 self.theme(b, "ghost")
                 self.font(b, "small")
                 with dpg.tooltip(b):
-                    dpg.add_text("之後載入的影片會自動帶入%s，還是可以各別調。\n"
-                                 "要按「備份並寫入手機」才會真的改到影片。"
-                                 % ("原音量（不調）" if g["target"] is None
-                                    else "目標 %.1f" % g["target"]))
+                    dpg.add_text("設定之後載入的影片自動調到多大聲。\n"
+                                 "要按「備份並寫入手機」才會真的改到影片。")
         dpg.add_spacer(height=px(2), parent=A)
 
     def _gain_stepper(self, A, W, value, chosen):
@@ -6982,7 +7036,7 @@ class App(object):
                     "win_undo", "win_confirm", "win_help", "win_env", "win_log", "win_wifi",
                     "dlg_tool_zip", "win_usb",
                     "pop_dev",
-                    "pop_backup", "pop_settings", "pop_help", "preview_tex",
+                    "pop_backup", "pop_settings", "pop_gain", "pop_help", "preview_tex",
                     "tex_reg"):
             if dpg.does_item_exist(tag):
                 dpg.delete_item(tag)

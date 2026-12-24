@@ -375,10 +375,10 @@ Fixed furniture per row: two-line title in body, then numerals for duration, qua
 Muted-ink label left, value right-aligned; numbers in numeral-value. 新長 and 移除 turn vermilion once there is a cut, because they describe what will be removed.
 
 ### Volume Block (inspector)
-Sits above 吸附方向. Top to bottom: a key-value row carrying the loudness or the change (`約 -32.3 → -30.0 LUFS`), a stepper (−, value, +), a way back, one small status line, and a pair of half-width ghost buttons: 小聲段落 n and 設為預設.
+Sits above 吸附方向. Top to bottom: a key-value row carrying the loudness or the change (`約 -32.3 → -30.0 LUFS`), a stepper (−, value, +), a way back, one small status line, and a pair of half-width ghost buttons: 小聲段落 n and 改預設….
 - **Always adjustable.** There is no mode to switch on first. The stepper reads 現在 while the video keeps its own volume and 目標 once it has been changed.
 - **Way back.** With no default set it is one ghost button, 回復原音量. Once a default exists it is a 原音量 / 預設 -18.0 segment; neither side is inked when the target is something else.
-- **Default.** 設為預設 stores the current choice (原音量 is a valid default); disabled and reworded to 已是預設 when it already is. A video whose volume was already written does not take the default again.
+- **Default.** 改預設… (設預設… when none is set) is always enabled and opens a small menu under itself: a combo of every level plus 不調，維持原音量, one line saying closer to 0 is louder, and 用這支現在的設定：-25.5 when that differs. The same combo sits in the 設定 menu as 影片預設響度, reachable with no video loaded. Choosing applies at once, also to the loaded video if it was following the old default. Never express a setting as a greyed-out 已是… button: it reads as locked. A video whose volume was already written does not take the default again.
 - Figures stay ink. Volume removes nothing, so it never turns vermilion.
 - 成品 plays the adjusted sound and 原片 the original. A change made while playing is heard within a moment.
 
