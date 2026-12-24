@@ -1088,6 +1088,18 @@ class Device(object):
         """把 App 關掉，讓它下次開啟重新讀緩存目錄。"""
         self.shell("am force-stop %s" % package, timeout=30)
 
+    def poke_awake(self):
+        """
+        讓手機重新計算螢幕自動關閉的時間，回傳下次最晚幾秒後要再叫一次。
+        送的是不代表任何按鍵的 KEYCODE_UNKNOWN：不改手機的設定，也不會把
+        使用者自己關掉的螢幕點亮。不再送之後，手機照原本的時間關螢幕。
+        """
+        out = self.shell("input keyevent 0; "
+                         "settings get system screen_off_timeout", timeout=15)
+        last = (out.split() or [""])[-1]
+        secs = int(last) / 1000.0 if last.isdigit() else 30.0
+        return max(4.0, min(secs / 3.0, 60.0))
+
     # ---- 探測 ----
 
     def find_roots(self):

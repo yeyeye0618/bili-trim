@@ -3175,6 +3175,28 @@ class App(object):
             self.post(done)
         threading.Thread(target=body, name="adb-watch", daemon=True).start()
 
+    def _keep_awake(self):
+        """
+        （背景執行緒）用著手機的時候不讓它自己關螢幕：螢幕鎖了，部分手機會停掉
+        無線偵錯。自己一條執行緒，因為傳檔（busy）的時候 _tick_watch 不會動，
+        而那正是最不能斷的時候。程式關掉或斷線就停，手機設定沒有動過。
+        """
+        serial, due = None, 0.0
+        while True:
+            time.sleep(1.0)
+            dev = self.device
+            if dev is None or self._lost:
+                serial = None
+                continue
+            if dev.serial == serial and time.monotonic() < due:
+                continue
+            serial = dev.serial
+            try:
+                wait = dev.poke_awake()
+            except (DEV.AdbError, OSError):
+                wait = 5.0              # 斷線由 _tick_watch 處理，這裡只要再試
+            due = time.monotonic() + wait
+
     def _phone_back(self, rows, new_ready):
         """
         斷線之後又看到手機。同一條連線就直接接著用；同一型號、換了連線方式
@@ -3535,8 +3557,7 @@ class App(object):
             if st.get("orig"):
                 note = "本機已有暫存副本，載入很快。"
             else:
-                note = "本機還沒有這支，載入要從手機傳 %s。" % fmt_bytes(
-                    it.total_bytes)
+                note = "本機還沒有這支。"
             if hist:
                 note += "這支在這台電腦上改過 %d 次。" % len(hist)
             self.hrule(LOOK.PAPER_3, 1, width=W, parent=A, track=False)
@@ -7184,6 +7205,8 @@ class App(object):
         self.start_font_upgrade()
         self.later(self.refresh_inspector)
         self.later(self.rebuild_library)
+        threading.Thread(target=self._keep_awake, name="keep-awake",
+                         daemon=True).start()
         self.startup()
 
         try:
