@@ -1644,7 +1644,7 @@ class App(object):
         try:
             browser = MDNS.Browser()
         except OSError as e:
-            self.post(lambda: self._wifi_status("沒辦法在網路上找手機：%s" % e, "bad"))
+            self.post(lambda e=e: self._wifi_status("沒辦法在網路上找手機：%s" % e, "bad"))
             self._wifi_watch = False
             return
         try:
