@@ -40,6 +40,7 @@ import numpy as np
 import dearpygui.dearpygui as dpg
 
 import bili_accel as ACC
+import bili_assemble as ASM
 import bili_backup as BK
 import bili_config as CFG
 import bili_device as DEV
@@ -92,6 +93,7 @@ UI_SCALE = 1.0       # 使用者自己調的字級倍率（設定選單裡的「
 
 # 音量的目標響度（LUFS）可以調的範圍；一級 1.5 dB，跟 AAC 能調的最小單位一樣
 GAIN_MIN, GAIN_MAX, GAIN_STEP = -36.0, -12.0, 1.5
+GAIN_KEEP = "不調，維持原音量"
 GAIN_START = -18.0       # 還沒估出這支的響度就按 − / +：從這裡開始
 
 BASE_FONT_PT = CFG.DEFAULT_FONT_PT
@@ -279,6 +281,26 @@ def fmt_dur(t):
     return fmt_time(round(float(t)))
 
 
+def fmt_span(t):
+    """一段有多長：「4 小時 31 分 39 秒」。不到一分鐘才留小數，再長就看不出差別。"""
+    t = max(float(t), 0.0)
+    if t < 59.95:
+        return ("%.1f" % t).removesuffix(".0") + " 秒"
+    t = int(round(t))
+    h, m, sec = t // 3600, t % 3600 // 60, t % 60
+    return " ".join("%d %s" % p for p in ((h, "小時"), (m, "分"), (sec, "秒")) if p[0])
+
+
+def gain_choices():
+    """預設響度的選項：不調，再來由大聲到小聲。"""
+    n = int(round((GAIN_MAX - GAIN_MIN) / GAIN_STEP))
+    return [GAIN_KEEP] + [gain_label(GAIN_MAX - i * GAIN_STEP) for i in range(n + 1)]
+
+
+def gain_label(target):
+    return GAIN_KEEP if target is None else "%.1f LUFS" % target
+
+
 def fmt_delta(d):
     """吸附挪了多少秒：0 就寫 0，不要出現 -0.0。"""
     if abs(d) < 0.05:
@@ -320,6 +342,8 @@ FOOT_H = 30        # 底列
 
 # 時間軸的尺度：一格要多寬才看得出是一格
 CELL_MIN = 9
+WAVE_DB = (-50.0, -10.0)   # 時間軸聲音波形的刻度：最矮到最高的響度
+WAVE_SILENT = -60.0        # 比這還小就當作沒有聲音，只畫細線
 RULER_MINOR = {1: 5, 2: 4, 5: 5, 10: 5, 15: 3, 30: 3, 60: 4, 120: 4, 300: 5,
                600: 5, 900: 3, 1800: 3, 3600: 4, 7200: 4}
 
@@ -335,14 +359,12 @@ class App(object):
         時間軸的幾何（實體像素）。DPI 與字級都會影響，所以換字級重建介面時
         要重算一次 —— 不重算的話時間軸會維持舊尺寸，字變大就擠在一起。
         """
-        # 時間軸由上而下：刻度、稿紙格（一格一個 fragment）、標記帶、說明列
+        # 時間軸由上而下：刻度、稿紙格（一格一個 fragment）、標記帶
         self.TL_RULER = px(28)
-        self.TL_CELLS = px(50)
+        self.TL_CELLS = px(60)     # 聲音的波形也畫在裡面
         self.TL_BAND = px(26)
-        self.TL_FOOT = px(22)
         self.TL_SCROLL = px(14)   # 最下面的捲軸：放大之後才有把手，拖它左右移動
-        self.TL_H = (self.TL_RULER + self.TL_CELLS + self.TL_BAND + self.TL_FOOT
-                     + self.TL_SCROLL)
+        self.TL_H = (self.TL_RULER + self.TL_CELLS + self.TL_BAND + self.TL_SCROLL)
         self.EDGE_GRAB = px(7)    # 抓刪除號兩端的像素容忍度
         self.ROW_H_HEAD = px(30)
         self.ROW_H = px(36)
@@ -366,7 +388,6 @@ class App(object):
         self._segs = {}
         self._later = []
         self._hover = None
-        self._foot_text = ""
         self._prefer_serial = None
         # Wi-Fi 視窗：在跑的動作（_wifi_tok 換了就是取消了）、清單上哪一列、
         # 正在問要不要清除哪一支、QR 有沒有展開
@@ -434,6 +455,8 @@ class App(object):
         self._loud_memo = (None, [])
         self._list_mode = "cuts"   # 時間軸下面的清單在顯示什麼，見 show_list
         self._quiet_btns = []      # 小聲段落清單裡的按鈕：[(item, 能不能按)]
+        self._wave_memo = (None, None)   # 聲音波形的資料，見 _wave()
+        self._wave_seen = 0        # 畫過幾段量好的聲音，多了就重畫
         self._loud_hits = []       # 時間軸上「最大聲／最小聲」文字的範圍，點了會跳過去
         self._gain_due = 0.0       # 播放中改了音量：到這個時間就從原地重播
         self.mark_in = None
@@ -996,9 +1019,27 @@ class App(object):
                           width=px(170), tag="font_combo",
                           default_value=font_label_of(self.cfg["font_pt"]),
                           callback=self.on_font_size)
+            dpg.add_combo(gain_choices(), label="影片預設響度", width=px(170),
+                          tag="gain_def_combo",
+                          default_value=gain_label(self.cfg["gain_default"]),
+                          callback=lambda s, v: self.set_gain_default(v))
+            with dpg.tooltip("gain_def_combo"):
+                dpg.add_text("之後載入的影片自動調到這個響度，每支一樣大聲。\n"
+                             "數字越接近 0 越大聲。")
             dpg.add_checkbox(label="寫入後自動關閉 B站 App",
                              default_value=self.cfg["force_stop_after_write"],
                              callback=self.on_force_stop_toggle)
+        # 右欄「改預設…」開的。不能掛在按鈕上：右欄一重畫按鈕就換掉了
+        with dpg.window(popup=True, show=False, tag="pop_gain",
+                        min_size=(px(280), px(20))):
+            dpg.add_text("之後載入的影片，自動調到：")
+            dpg.add_combo(gain_choices(), tag="gain_def_combo2", width=px(250),
+                          callback=lambda s, v: self.set_gain_default(v))
+            self.font(dpg.add_text("數字越接近 0 越大聲。每支還是可以各別調。",
+                                   color=LOOK.INK_2), "small")
+            b = dpg.add_button(tag="btn_gain_use", height=px(32), width=px(250),
+                               callback=self.on_gain_use)
+            self.theme(b, "ghost")
         with dpg.popup("bar_help", mousebutton=left, tag="pop_help",
                        min_size=(px(220), px(20))):
             dpg.add_menu_item(label="這個工具的限制",
@@ -2638,7 +2679,7 @@ class App(object):
             pad, gap = px(15), px(10)
             want = int(pane_h - 2 * pad - 4 * gap - th - hh - self.TL_H
                        - self.CUTS_H - px(4))
-            want = max(want, px(120))
+            want = max(want, px(100))
             # 視窗很矮的時候區間表少一列，把高度讓給畫面
             compact = want < px(200) or (self._cuts_compact and want < px(250))
             if compact != self._cuts_compact:
@@ -2880,8 +2921,7 @@ class App(object):
                     and self._gain["job"].loud is not None)),
                 ("btn_gain_dn", not self.busy and self._gain_next(-1) is not None),
                 ("btn_gain_up", not self.busy and self._gain_next(1) is not None),
-                ("btn_gain_def", not self.busy and self._gain is not None
-                 and self._gain["target"] != self.cfg["gain_default"]),
+                ("btn_gain_def", not self.busy and self._gain is not None),
                 ("btn_add_cut", loaded and self.mark_in is not None
                  and self.mark_out is not None),
                 ("btn_mark_in", loaded),
@@ -3482,6 +3522,28 @@ class App(object):
             self.post(done)
         threading.Thread(target=body, name="adb-watch", daemon=True).start()
 
+    def _keep_awake(self):
+        """
+        （背景執行緒）用著手機的時候不讓它自己關螢幕：螢幕鎖了，部分手機會停掉
+        無線偵錯。自己一條執行緒，因為傳檔（busy）的時候 _tick_watch 不會動，
+        而那正是最不能斷的時候。程式關掉或斷線就停，手機設定沒有動過。
+        """
+        serial, due = None, 0.0
+        while True:
+            time.sleep(1.0)
+            dev = self.device
+            if dev is None or self._lost:
+                serial = None
+                continue
+            if dev.serial == serial and time.monotonic() < due:
+                continue
+            serial = dev.serial
+            try:
+                wait = dev.poke_awake()
+            except (DEV.AdbError, OSError):
+                wait = 5.0              # 斷線由 _tick_watch 處理，這裡只要再試
+            due = time.monotonic() + wait
+
     def _phone_back(self, rows, new_ready):
         """
         斷線之後又看到手機。同一條連線就直接接著用；同一型號、換了連線方式
@@ -3717,7 +3779,7 @@ class App(object):
     def kv(self, parent, label, value, color=LOOK.INK, width=0):
         """
         資訊欄的一列：左邊名稱、右邊數值（靠右）。
-        數值裡的英數字用數字字型、中文用內文，兩者都是一般體 —— 「2 段 · 120.0 s」
+        數值裡的英數字用數字字型、中文用內文，兩者都是一般體 —— 「2 段 · 2 分 5 秒」
         這種混排的值才不會一半粗一半細。
         """
         lw = self.measure(label, "small")
@@ -3805,7 +3867,7 @@ class App(object):
             self.kv(P, "原長", fmt_dur(self.duration), width=W)
             self.kv(P, "新長", fmt_dur(self.duration - removed),
                     color=red, width=W)
-            self.kv(P, "移除", ("%d 段 · %.1f s" % (len(snap), removed))
+            self.kv(P, "移除", ("%d 段 · %s" % (len(snap), fmt_span(removed)))
                     if snap else "還沒有", color=red, width=W)
             vb, ab = self.media_sizes()
             if vb is not None:
@@ -3842,8 +3904,7 @@ class App(object):
             if st.get("orig"):
                 note = "本機已有暫存副本，載入很快。"
             else:
-                note = "本機還沒有這支，載入要從手機傳 %s。" % fmt_bytes(
-                    it.total_bytes)
+                note = "本機還沒有這支。"
             if hist:
                 note += "這支在這台電腦上改過 %d 次。" % len(hist)
             self.hrule(LOOK.PAPER_3, 1, width=W, parent=A, track=False)
@@ -4010,14 +4071,14 @@ class App(object):
 
         threading.Thread(target=body, name="查占用", daemon=True).start()
 
-    def _free_space(self, device, item, known):
+    def _free_space(self, device, item, known, saved=0):
         """
         寫回手機之後（工作執行緒裡）順手做。省不到不算寫入失敗，影片照樣能播；
-        只有檔案停在變短的狀態才要跳出來講。
+        只有檔案停在變短的狀態才要跳出來講。saved 是在手機上組檔時已經省下的。
         """
         self.progress(1.0, "省空間")
         try:
-            saved = SPACE.free(device, item, known=known)
+            saved += SPACE.free(device, item, known=known)
             SPACE.fill_usage(device, [item])
             if saved:
                 self.log("省空間：剪掉的部分不再占用手機，少占 %s。"
@@ -4675,17 +4736,26 @@ class App(object):
         self.seek_to(max(a - 3, 0))
         self.zoom_to(a - 10, b + 10)
 
+    def _span_w(self, t):
+        """fmt_span(t) 寫在清單裡有多寬（數字用數字字型、中文用內文）。"""
+        return int(sum(self.measure(r, "num" if r.isascii() else "body")
+                       for r in _ASCII_RUN.findall(fmt_span(t)))) + 1
+
     def _cut_cols(self, W):
         """區間表的欄位：(左緣, 寬)。起、迄兩欄平分剩下的寬度。"""
+        spans = [b - a for a, b in self.snapped()[0] or []]
+        if self.mark_in is not None and self.mark_out is not None:
+            spans.append(abs(self.mark_out - self.mark_in))
+        most = max(map(self._span_w, spans), default=0)
         pad, gap = px(13), px(12)
-        fixed = (("tick", px(16)), ("len", px(80)), ("snap", px(116)),
+        fixed = (("tick", px(16)), ("len", max(px(80), most)), ("snap", px(116)),
                  ("look", px(36)), ("del", px(52)))
         half = int((W - 2 * pad - sum(w for _, w in fixed) - 6 * gap) / 2)
         if half < px(112):
             # 窄的時候先拿掉「吸附」那欄（滑到長度上看得到），間距也收緊，
             # 起迄要放得下到毫秒的時間
             pad, gap = px(10), px(7)
-            fixed = (("tick", px(14)), ("len", px(66)), ("look", px(30)),
+            fixed = (("tick", px(14)), ("len", max(px(66), most)), ("look", px(30)),
                      ("del", px(46)))
             half = max(int((W - 2 * pad - sum(w for _, w in fixed)
                             - 5 * gap) / 2), px(96))
@@ -4722,10 +4792,14 @@ class App(object):
 
         def text(s, key, y, role="num", color=LOOK.INK, h=RH):
             x = C[key][0]
-            t = dpg.add_text(s, parent=L, color=color,
-                             pos=(x, y + (h - (lh_s if role in ("small", "num_s")
-                                               else lh)) // 2))
-            self.font(t, role)
+            for run in _ASCII_RUN.findall(s) if role == "num" else (s,):
+                use = "body" if role == "num" and not run.isascii() else role
+                t = dpg.add_text(run, parent=L, color=color,
+                                 pos=(int(x), y + (h - (
+                                     lh_s if role in ("small", "num_s")
+                                     else lh)) // 2))
+                self.font(t, use)
+                x += self.measure(run, use)
             return t
 
         def button(label, key, y, theme, cb, tag=0, user_data=None, role="body",
@@ -4783,7 +4857,7 @@ class App(object):
                                  "會再吸附一次。" % fmt_time(cut[side], True))
             # 長度寫「實際會刪掉的」（吸附之後），跟刪除號、資訊欄、確認視窗同一個數
             real = (row[3] - row[2]) if row is not None else (cut[1] - cut[0])
-            d = text("%.1f s" % real, "len", y)
+            d = text(fmt_span(real), "len", y)
             if row is not None:
                 _, _, sa, sb = row
                 if "snap" in C:
@@ -4791,10 +4865,10 @@ class App(object):
                                           fmt_delta(sb - cut[1])), "snap", y,
                              color=LOOK.INK_2)
                 with dpg.tooltip(d):
-                    dpg.add_text("標的是 %.1f 秒，實際會刪 %s – %s（%.1f 秒）。\n"
+                    dpg.add_text("標的是 %s，實際會刪 %s – %s（%s）。\n"
                                  "切點只能落在 fragment 邊界，所以起訖各挪了一點。"
-                                 % (cut[1] - cut[0], fmt_time(sa, True),
-                                    fmt_time(sb, True), sb - sa))
+                                 % (fmt_span(cut[1] - cut[0]), fmt_time(sa, True),
+                                    fmt_time(sb, True), fmt_span(sb - sa)))
             b = button("看", "look", y, "link", self.goto_cut, user_data=i)
             with dpg.tooltip(b):
                 dpg.add_text("跳到這段前面，放大看接縫")
@@ -4832,7 +4906,7 @@ class App(object):
         # 「加入移除區段」佔掉右邊幾欄：一顆按鈕做完「加入」，標記同時清空
         first = "snap" if "snap" in C else "len"
         if first == "snap" and self.mark_in is not None and self.mark_out is not None:
-            text("%.1f s" % abs(self.mark_out - self.mark_in), "len", y)
+            text(fmt_span(abs(self.mark_out - self.mark_in)), "len", y)
         right = C["del"][0] + C["del"][1]
         b = button("加入移除區段", first, y, "ink_s", self.add_cut_from_marks,
                    tag="btn_add_cut", width=right - C[first][0])
@@ -5092,11 +5166,12 @@ class App(object):
         key = (id(loud), tuple(map(tuple, snap)), p and p["key"])
         if self._loud_memo[0] != key:
             out = []
-            for name, i in zip(("最大聲", "最小聲"), loud.extremes(snap)):
+            db = p["steps"] * GAIN.STEP_DB if p else None
+            for name, i in zip(("最大聲", "最小聲"), loud.extremes(snap, db)):
                 if i is None:
                     continue
                 t, now = loud.span_at(i)
-                to = loud.span_at(i, p["steps"] * GAIN.STEP_DB)[1] if p else None
+                to = loud.span_at(i, db)[1] if p else None
                 out.append((name, t, now, to))
             self._loud_memo = (key, out)
         return self._loud_memo[1]
@@ -5338,7 +5413,8 @@ class App(object):
         W = int(self.tl_w) - px(11) - 2
         HH, RH = self.ROW_H_HEAD, self.ROW_H
         pad, gap = px(10), px(8)
-        cols = [("a", px(84)), ("len", px(60)), ("loud", px(136)), ("dn", px(30)),
+        most = max((self._span_w(b - a) for a, b, _ in self.quiet_rows()), default=0)
+        cols = [("a", px(84)), ("len", max(px(60), most)), ("loud", px(136)), ("dn", px(30)),
                 ("add", px(70)), ("up", px(30)), ("fill", px(70))]
         if sum(w for _, w in cols) + gap * 6 + 2 * pad > W:
             cols = [c for c in cols if c[0] != "len"]
@@ -5405,7 +5481,7 @@ class App(object):
                    self.goto_quiet, (a, b),
                    tip="跳到這段前面聽（切到「成品」才是調整後的聲音）")
             if "len" in C:
-                text("%.0f s" % (b - a), C["len"][0], y, LOOK.INK_2)
+                text(fmt_span(b - a), C["len"][0], y, LOOK.INK_2)
             old = loud.part_level(a, b, c["steps"] * GAIN.STEP_DB)
             new = loud.part_level(a, b, p["steps"] * GAIN.STEP_DB) if k and p else None
             if old is not None:
@@ -5448,11 +5524,39 @@ class App(object):
             self.reset_gain()
 
     def on_gain_default(self, *_):
-        """把現在這個設定記成預設，之後載入的影片自動帶入。"""
-        self.cfg["gain_default"] = self._gain["target"]
+        """打開「改預設」的小選單。"""
+        target = self._gain["target"]
+        dpg.set_value("gain_def_combo2", gain_label(self.cfg["gain_default"]))
+        dpg.configure_item("btn_gain_use", show=target != self.cfg["gain_default"],
+                           label="用這支現在的設定：" + (
+                               "原音量" if target is None else "%.1f" % target))
+        # 右欄在視窗最右邊，選單靠右對齊按鈕、開在下面，才不會跑出畫面
+        x, y = dpg.get_item_rect_min("btn_gain_def")
+        w, h = dpg.get_item_rect_size("btn_gain_def")
+        dpg.set_item_pos("pop_gain", [max(int(x + w - px(282)), 0), int(y + h + px(4))])
+        dpg.show_item("pop_gain")
+
+    def on_gain_use(self, *_):
+        dpg.hide_item("pop_gain")
+        self.set_gain_default(gain_label(self._gain["target"]))
+
+    def set_gain_default(self, label):
+        """
+        改預設響度（選單上的字）。正在用舊預設的這支跟著改，馬上看得到、聽得到；
+        自己調過的、寫入過的不動。
+        """
+        new = None if label == GAIN_KEEP else float(label.split()[0])
+        old, g = self.cfg["gain_default"], self._gain
+        self.cfg["gain_default"] = new
         save_config(self.cfg)
-        self.post(self.refresh_inspector)
-        self.post(self.sync_enabled)
+        for tag in ("gain_def_combo", "gain_def_combo2"):
+            dpg.set_value(tag, gain_label(new))
+        self.log("影片預設響度改成「%s」，之後載入的影片會自動帶入。" % gain_label(new))
+        if g is not None and g["target"] == old and not g["last"] and not self.busy:
+            self.set_gain_target(new)
+        else:
+            self.post(self.refresh_inspector)
+            self.post(self.sync_enabled)
 
     def _gain_actions(self, A, W):
         """資訊欄的「音量」：這支會怎麼變、− / +、調回、預設。"""
@@ -5514,16 +5618,14 @@ class App(object):
                                  "兩頭會漸漸變大、變小，不會突然跳。\n"
                                  "段落裡的底噪也會跟著變大。")
                 b = dpg.add_button(
-                    label="已是預設" if g["target"] == default else "設為預設",
+                    label="設預設…" if default is None else "改預設…",
                     tag="btn_gain_def", width=W - px(8) - half, height=px(32),
                     callback=self.on_gain_default)
                 self.theme(b, "ghost")
                 self.font(b, "small")
                 with dpg.tooltip(b):
-                    dpg.add_text("之後載入的影片會自動帶入%s，還是可以各別調。\n"
-                                 "要按「備份並寫入手機」才會真的改到影片。"
-                                 % ("原音量（不調）" if g["target"] is None
-                                    else "目標 %.1f" % g["target"]))
+                    dpg.add_text("設定之後載入的影片自動調到多大聲。\n"
+                                 "要按「備份並寫入手機」才會真的改到影片。")
         dpg.add_spacer(height=px(2), parent=A)
 
     def _gain_stepper(self, A, W, value, chosen):
@@ -5597,6 +5699,10 @@ class App(object):
                 self.player.seek(self.player.pos)
         g = self._gain
         if g is not None and g["job"].loud is None and \
+                len(g["job"].parts) != self._wave_seen:
+            self._wave_seen = len(g["job"].parts)
+            self.request_redraw()           # 量到哪，聲音就畫到哪
+        if g is not None and g["job"].loud is None and \
                 dpg.does_item_exist("gain_note"):
             note = self._gain_note()
             if dpg.get_value("gain_note") != note:
@@ -5616,7 +5722,7 @@ class App(object):
     # 時間軸
     # ======================================================================= #
 
-    # 由上而下的四條帶子（drawlist 內的 y 座標）
+    # 由上而下的三條帶子加捲軸（drawlist 內的 y 座標）
     @property
     def y_cells(self):
         return self.TL_RULER
@@ -5631,7 +5737,7 @@ class App(object):
 
     @property
     def y_scroll(self):
-        return self.y_foot + self.TL_FOOT
+        return self.y_foot
 
     def t2x(self, t):
         span = max(self.view_b - self.view_a, 1e-6)
@@ -5695,9 +5801,8 @@ class App(object):
             self._fill_cuts_table()       # 欄寬跟著編輯欄走
         self.fit_preview()
 
-    def _set_desc(self, desc, foot):
+    def _set_desc(self, desc):
         self._desc_full = desc
-        self._foot_text = foot
 
     def _inner_w(self):
         try:
@@ -5753,9 +5858,9 @@ class App(object):
 
     def redraw_timeline(self):
         """
-        稿紙：上緣刻度、中間一格一個 fragment 的格子、下面一條標記帶、最下面說明。
+        稿紙：上緣刻度、中間一格一個 fragment 的格子、下面一條標記帶、最下面捲軸。
         要移除的段落把格子染成淡硃砂，上面畫一條帶回鉤的硃砂橫線（刪除號），
-        正中央寫「刪 52.0 s」。線永遠落在格線上 —— 切點只能在 fragment 邊界，
+        正中央寫「刪 1 分 45 秒」。線永遠落在格線上 —— 切點只能在 fragment 邊界，
         不用另外解釋。
         """
         self._pending_redraw = False
@@ -5770,8 +5875,7 @@ class App(object):
                            parent=D)
 
         if self.vtrack is None:
-            self._set_desc("滾輪縮放 · 拖上面的刻度找畫面 · 放大後拖格子左右移動（Shift+滾輪也行）",
-                           "切點只能落在格線上（fragment 邊界，約每 5 秒一格）")
+            self._set_desc("滾輪縮放 · 拖上面的刻度找畫面 · 放大後拖格子左右移動（Shift+滾輪也行）")
             dpg.draw_rectangle((0, yc), (W, yb), fill=LOOK.PAPER_2,
                                color=LOOK.PAPER_2, parent=D)
             t = dpg.draw_text((px(14), yc + (self.TL_CELLS - px(16)) / 2),
@@ -5799,6 +5903,7 @@ class App(object):
                                fill=LOOK.VERMILION_PALE,
                                color=LOOK.VERMILION_PALE, parent=D)
 
+        self._draw_wave(snap, yb)
         self._draw_cells(yc, yb)
         self._draw_ruler(0, yc)
 
@@ -5841,7 +5946,7 @@ class App(object):
             self._draw_strike(i, x0, x1, b - a, yc)
 
         # 播放頭：黑色細線，頂端一個小方塊壓在刻度帶底部。先畫它，
-        # 「刪 xx s」的紙色底才蓋得過去，字不會被線劃過
+        # 「刪 …」的紙色底才蓋得過去，字不會被線劃過
         line, head = self._playhead_rects()
         dpg.draw_rectangle(*line, fill=LOOK.INK, color=LOOK.INK, parent=D,
                            tag="tl_playhead")
@@ -5854,15 +5959,6 @@ class App(object):
                 continue
             last_label_end = self._draw_strike_label(x0, x1, b - a, yc,
                                                      last_label_end)
-
-        # 說明列（太長就截短，不要被框切掉一半）
-        y = yf + (self.TL_FOOT - px(16)) / 2.0
-        foot = self._foot_text
-        if self.measure(foot, "small") > W - px(20):
-            foot = self.wrap(foot, "small", W - px(20), 1)[0]
-        t = dpg.draw_text((px(10), y), foot, size=px(16),
-                          color=LOOK.INK_2, parent=D)
-        self.font(t, "small")
 
         self._draw_scroll(W)
         self._draw_frame(W, H)
@@ -5901,7 +5997,7 @@ class App(object):
 
     def _draw_frame(self, W, H):
         D = "timeline"
-        for y in (self.y_cells, self.y_foot, self.y_scroll):
+        for y in (self.y_cells, self.y_scroll):
             dpg.draw_line((0, crisp(y)), (W, crisp(y)), color=LOOK.GRID,
                           thickness=1, parent=D)
         dpg.draw_rectangle((0.5, 0.5), (W - 0.5, H - 0.5), color=LOOK.GRID,
@@ -5921,18 +6017,13 @@ class App(object):
             if per_px * k >= px(CELL_MIN):
                 break
         self._grid_k = k
-        snap_word = "外擴" if self.cfg["snap"] == "outer" else "內縮"
         if k == 1:
             self._set_desc("一格＝一個 fragment＝%.3f 秒 · 拖刻度找畫面 · 拖格子左右移動 · 滾輪縮放"
-                           % avg_s,
-                           "切點只能落在格線上 · %s吸附 · 音訊精切 ±23 ms"
-                           % snap_word)
+                           % avg_s)
         else:
-            self._set_desc("一格＝%d 個 fragment（約 %.0f 秒）· 拖刻度找畫面%s · 滾輪縮放"
-                           % (k, avg_s * k, " · 拖格子左右移動"
-                              if self._scroll_thumb(W) else ""),
-                           "切點只能落在 fragment 邊界 · 放大才看得到每一格 · "
-                           "%s吸附 · 音訊精切 ±23 ms" % snap_word)
+            self._set_desc("一格＝%d 個 fragment（約 %s）· 拖刻度找畫面%s · 滾輪縮放"
+                           % (k, fmt_span(round(avg_s * k)), " · 拖格子左右移動"
+                              if self._scroll_thumb(W) else ""))
         start = lo - lo % k
         for i in range(start, hi, k):
             x = self.t2x(b[i])
@@ -5974,10 +6065,91 @@ class App(object):
                     self.font(tt, "num_s")
             t += minor
 
+    def _wave(self):
+        """
+        畫聲音要的資料：(秒, 能量累加)，照現在的音量設定算。還沒量到就是 None。
+        累加過的，不管縮放到多大，每個像素的平均都是一次減法。
+        """
+        g = self._gain
+        if g is None or g["job"].error:
+            return None
+        job, p = g["job"], self.gain_change()
+        key = (id(job), job.loud is not None or len(job.parts), p and p["key"])
+        if self._wave_memo[0] != key:
+            got = job.wave()
+            if got is not None:
+                at, db = got
+                if p and job.loud is not None:
+                    db = db + job.loud._frame_db_at(p["steps"] * GAIN.STEP_DB)
+                elif p:                     # 估的只知道整支加多少
+                    db = db + p["base"] * GAIN.STEP_DB
+                got = at, np.concatenate(
+                    [[0.0], np.cumsum(10 ** (np.clip(db, -120, 0) / 10))])
+            self._wave_memo = (key, got)
+        return self._wave_memo[1]
+
+    def _wave_h(self, db):
+        """響度對應的波形總高度（像素）。刻度固定，調大聲波形就真的變高。"""
+        lo, hi = WAVE_DB
+        return np.clip((db - lo) / (hi - lo), 0, 1) * (self.TL_CELLS - px(4))
+
+    def _draw_wave(self, snap, yb):
+        """
+        整支的聲音：上下對稱的波形，越高越大聲，沒聲音只剩中間一條細線，還沒量到
+        的地方連細線都沒有。小聲段落顏色比較深，要刪掉的段落比較淡。
+        """
+        got = self._wave()
+        if got is None:
+            return
+        at, total = got
+        D, W = "timeline", self.tl_w
+        # 一像素一個值，對齊時間而不是畫面，左右拖的時候才不會閃
+        step = (self.view_b - self.view_a) / max(W, 1)
+        k = np.arange(int(max(self.view_a, 0) / step),
+                      int(min(self.view_b, self.duration) / step) + 1)
+        mid = (k + 0.5) * step
+        half = max(1.5 * step, 0.15)        # 前後多看一點，邊緣才圓滑
+        i, j = np.searchsorted(at, mid - half), np.searchsorted(at, mid + half)
+        db = 10 * np.log10(np.maximum((total[j] - total[i])
+                                      / np.maximum(j - i, 1), 1e-12))
+        # 高度取整，左右一樣高的併成一塊，要畫的東西少很多
+        tall = np.where(db > WAVE_SILENT,
+                        np.maximum(np.round(self._wave_h(db) / 2), 1), 0)
+        tall[j <= i] = -1                   # 還沒量到
+        tone = np.zeros(len(k), int)
+        for a, b, _ in self.quiet_rows():
+            tone[(mid >= a) & (mid <= b)] = 1
+        for a, b in snap:
+            tone[(mid >= a) & (mid <= b)] = 2
+        cols = (LOOK.INK_3, LOOK.INK_2, LOOK.INK_3[:3] + (120,))
+        edge = np.flatnonzero((np.diff(tall) != 0) | (np.diff(tone) != 0)) + 1
+        edge = np.concatenate([[0], edge, [len(k)]])
+        xs = np.clip(np.round(self.t2x(np.append(k, k[-1] + 1) * step)), 0, W)
+        yc = round(yb - self.TL_CELLS / 2.0)
+        for a, b in zip(edge[:-1].tolist(), edge[1:].tolist()):
+            h, x0, x1 = float(tall[a]), float(xs[a]), float(xs[b])
+            if h < 0 or x1 <= x0:
+                continue
+            dpg.draw_rectangle((x0, yc - h), (x1, yc + max(h, 1)),
+                               fill=cols[tone[a]], color=(0, 0, 0, 0),
+                               thickness=0, parent=D)
+
+    def _wave_status(self):
+        """聲音還沒畫完整、或畫不出來的時候，寫在標記帶上的一句話。"""
+        job = self._gain and self._gain["job"]
+        if not job:
+            return ""
+        if job.error:
+            return "這支的聲音量不了，原因在右邊"
+        if job.loud is None:
+            return "正在量聲音 %d%%" % (job.frac * 100)
+        return "" if job.loud.integrated() is not None else "整支都沒有聲音"
+
     def _draw_loud(self, snap, yb):
         """
-        最大聲、最小聲：格子底部一根實心直條（高的是最大聲、矮的是最小聲），
-        名稱和響度寫在下面的標記帶。字放右邊，被擋到就放左邊，再不行只留直條。
+        最大聲、最小聲：波形上緣的圓點（實心是最大聲、空心是最小聲），一條細線
+        連到標記帶上的名稱和響度。字放在正下方，被擋到就往右、往左讓，再不行
+        只留圓點。
         """
         D, W = "timeline", self.tl_w
         # 小聲段落：貼著格子底部的灰條；加大過的變高、變深
@@ -5995,25 +6167,35 @@ class App(object):
             if t is not None:
                 x = self.t2x(t)
                 taken.append((x - px(2), x + px(6) + self.measure(lab, "strong_s")))
-        gap = px(7)
+        status = self._wave_status()
+        if status:
+            tw = self.measure(status, "small")
+            for lx in (px(10), W - tw - px(10)):
+                if not any(lx - px(4) < b and lx + tw + px(4) > a for a, b in taken):
+                    tt = dpg.draw_text((lx, yb + px(2)), status, size=px(16),
+                                       color=LOOK.INK_2, parent=D)
+                    self.font(tt, "small")
+                    break
         marks = self.loud_marks(snap)
-        xs = [self.t2x(m[1]) for m in marks]
-        taken += [(x - px(3), x + px(3)) for x in xs if 0 <= x <= W]
-        for (name, t, now, to), x in zip(marks, xs):
+        for name, t, now, to in marks:
+            x = self.t2x(t + 1.5)           # 那 3 秒的正中間
             if not 0 <= x <= W:
                 continue
             hot = self._hover == ("loud", name)
-            tall = 0.6 if name == "最大聲" else 0.25
-            dpg.draw_rectangle((x - px(2), yb - self.TL_CELLS * tall),
-                               (x + px(2), yb), fill=LOOK.INK,
-                               color=LOOK.INK, parent=D)
+            y = yb - (self.TL_CELLS + float(self._wave_h(now if to is None else to))) / 2
+            dpg.draw_line((crisp(x), y), (crisp(x), yb + px(3)), color=LOOK.INK,
+                          thickness=1, parent=D)
+            dpg.draw_circle((x, y), px(5 if hot else 4), color=LOOK.INK,
+                            fill=LOOK.INK if name == "最大聲" else LOOK.PAPER,
+                            thickness=max(px(1.5), 1), parent=D)
             text = "%s %.1f" % (name, now)
             if to is not None and "%.1f" % to != "%.1f" % now:
                 text += " → %.1f" % to
-            runs = [(r, "num_s" if r.isascii() else "small")
+            runs = [(r, "num_s" if r.isascii() else "strong_s")
                     for r in _ASCII_RUN.findall(text)]
             tw = sum(self.measure(r, role) for r, role in runs)
-            for lx in (x + gap, x - gap - tw):
+            mid = min(max(x - tw / 2, px(4)), W - tw - px(4))
+            for lx in (mid, x - px(2), x + px(2) - tw):
                 if lx >= px(2) and lx + tw <= W - px(2) and not any(
                         lx - px(4) < b and lx + tw + px(4) > a for a, b in taken):
                     break
@@ -6021,10 +6203,10 @@ class App(object):
                 continue
             taken.append((lx, lx + tw))
             self._loud_hits.append((lx - px(4), lx + tw + px(4), name, t))
-            dpg.draw_rectangle((lx - px(3), yb + px(2)), (lx + tw + px(3), yb + px(17)),
+            dpg.draw_rectangle((lx - px(3), yb + px(4)), (lx + tw + px(3), yb + px(21)),
                                fill=LOOK.PAPER, color=LOOK.PAPER, parent=D)
             for r, role in runs:
-                tt = dpg.draw_text((lx, yb + px(2)), r, size=px(16),
+                tt = dpg.draw_text((lx, yb + px(4)), r, size=px(16),
                                    color=LOOK.INK if hot else LOOK.INK_2, parent=D)
                 self.font(tt, role)
                 lx += self.measure(r, role)
@@ -6072,11 +6254,12 @@ class App(object):
                                fill=col, color=col, parent=D)
 
     def _draw_strike_label(self, x0, x1, secs, yc, prev_end):
-        """「刪 52.0 s」：放在刪除號正上方，紙色底。跟前一個重疊就不畫。"""
+        """「刪 1 分 45 秒」：放在刪除號正上方，紙色底。跟前一個重疊就不畫。"""
         D, W = "timeline", self.tl_w
-        num = " %.1f s" % secs
-        w1, w2 = self.measure("刪", "strong_s"), self.measure(num, "num_s")
-        tw = w1 + w2
+        runs = [("刪 ", "strong_s")] + [
+            (r, "num_s" if r.isascii() else "strong_s")
+            for r in _ASCII_RUN.findall(fmt_span(secs))]
+        tw = sum(self.measure(r, role) for r, role in runs)
         pad = px(5)
         lx = min(max((x0 + x1) / 2.0 - tw / 2.0, pad + 1), W - tw - pad - 1)
         if lx - pad < prev_end + px(4):
@@ -6084,12 +6267,12 @@ class App(object):
         ly = yc + px(2)
         dpg.draw_rectangle((lx - pad, ly), (lx + tw + pad, ly + px(18)),
                            fill=LOOK.PAPER, color=LOOK.PAPER, parent=D)
-        t = dpg.draw_text((lx, ly + px(1)), "刪", size=px(16),
-                          color=LOOK.VERMILION, parent=D)
-        self.font(t, "strong_s")
-        t = dpg.draw_text((lx + w1, ly + px(1)), num, size=px(16),
-                          color=LOOK.VERMILION, parent=D)
-        self.font(t, "num_s")
+        x = lx
+        for r, role in runs:
+            t = dpg.draw_text((x, ly + px(1)), r, size=px(16),
+                              color=LOOK.VERMILION, parent=D)
+            self.font(t, role)
+            x += self.measure(r, role)
         return lx + tw + pad
 
     def _playhead_rects(self):
@@ -6553,12 +6736,13 @@ class App(object):
             if len(parts) > 6:
                 lines.append("    …另外還有 %d 段" % (len(parts) - 6))
         if snap:
-            lines += ["", "要移除 %d 段，共 %.1f 秒（原片 %s → 成品 %s）："
-                      % (len(snap), total, fmt_dur(self.duration),
+            lines += ["", "要移除 %d 段，共 %s（原片 %s → 成品 %s）："
+                      % (len(snap), fmt_span(total), fmt_dur(self.duration),
                          fmt_dur(self.duration - total))]
         for i, (a, b) in enumerate(snap, 1):
-            lines.append("    %d. %s - %s   （%.1f s）"
-                         % (i, fmt_time(a, True), fmt_time(b, True), b - a))
+            lines.append("    %d. %s - %s   （%s）"
+                         % (i, fmt_time(a, True), fmt_time(b, True),
+                            fmt_span(b - a)))
         lines += [
             "",
             "寫入前會先備份成一個檔案：",
@@ -6602,7 +6786,7 @@ class App(object):
             self.log("備份成 %s" % dest)
             man = BK.create(local, dest, item=item,
                             extra=did,
-                            progress=self._mk_progress("備份 "))
+                            progress=self._mk_progress())
             self.log("備份完成（%s，%d 個檔案）"
                      % (fmt_bytes(dest.stat().st_size), len(man["files"])))
 
@@ -6676,9 +6860,19 @@ class App(object):
                 if gain_path != tried:
                     self._remove_quiet(gain_path)   # 這次才做的，用完就丟
 
-            # 3) 推回手機
-            report = device.push_cache(out, item, rels=changed,
-                                       progress=self._mk_progress("推送 "))
+            # 3) 放回手機：剪過的檔案在手機上用原檔組，組不成的和其他小檔用推的。
+            # 調過音量的音軌整條都改過，只能推
+            report, saved = [], 0
+            if snap:
+                recipes = {"%s/video.m4s" % q_name: ASM.Recipe(vplan, v_new, v_info)}
+                if not gain_path:
+                    recipes["%s/audio.m4s" % q_name] = ASM.Recipe(aplan, a_new, a_info)
+                report, saved = ASM.install(device, item, recipes, log=self.log,
+                                            progress=self._mk_progress())
+            rest = [r for r in changed if r not in [x[0] for x in report]]
+            if rest:
+                report += device.push_cache(out, item, rels=rest,
+                                            progress=self._mk_progress())
             bad = [r for r in report if not r[3]]
             for rel, mine, theirs, ok in report:
                 self.log("  %-16s 本機 %s / 裝置 %s  %s"
@@ -6720,7 +6914,7 @@ class App(object):
                 except DEV.AdbError as e:
                     self.log("關閉 App 失敗（不影響結果）：%s" % e)
             self._free_space(device, item,
-                             [r[0].rsplit("/", 1)[-1] for r in report])
+                             [r[0].rsplit("/", 1)[-1] for r in report], saved)
             self.progress(1.0, "完成")
             return dest
 
@@ -7079,7 +7273,7 @@ class App(object):
             target = _Target()
             report = device.push_cache(out, target,
                                        rels=[f["rel"] for f in bi.files],
-                                       progress=self._mk_progress("推送 "))
+                                       progress=self._mk_progress())
             bad = [r for r in report if not r[3]]
             for rel, mine, theirs, ok in report:
                 self.log("  %-16s %s" % (rel, "相符" if ok else "不符！"))
@@ -7210,7 +7404,7 @@ class App(object):
                     "win_undo", "win_confirm", "win_help", "win_env", "win_log", "win_wifi",
                     "dlg_tool_zip", "win_usb",
                     "pop_dev",
-                    "pop_backup", "pop_settings", "pop_help", "preview_tex",
+                    "pop_backup", "pop_settings", "pop_gain", "pop_help", "preview_tex",
                     "tex_reg"):
             if dpg.does_item_exist(tag):
                 dpg.delete_item(tag)
@@ -7315,6 +7509,7 @@ class App(object):
     def run(self):
         global UI_SCALE
         UI_SCALE = self.cfg.get("font_pt", BASE_FONT_PT) / float(BASE_FONT_PT)
+        self._compute_metrics()             # __init__ 算的時候還不知道字級
         dpg.create_context()
         # 一張 1x1 的白圖：所有細線都是它染色拉長的（重建介面時不刪）
         with dpg.texture_registry(tag="ui_tex"):
@@ -7357,6 +7552,8 @@ class App(object):
         self.start_font_upgrade()
         self.later(self.refresh_inspector)
         self.later(self.rebuild_library)
+        threading.Thread(target=self._keep_awake, name="keep-awake",
+                         daemon=True).start()
         self.startup()
 
         try:

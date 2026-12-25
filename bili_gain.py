@@ -599,21 +599,23 @@ class Loudness(object):
         k = np.clip((self.at * self.rate / 1024).astype(int), 0, len(frame_db) - 1)
         return frame_db[k]
 
-    def extremes(self, skip=()):
+    def extremes(self, skip=(), frame_db=None):
         """
         最大聲和最小聲的那 3 秒從哪裡開始：[值的編號或 None, 值的編號或 None]。
-        skip 是要剪掉的 [(起, 迄), ...]，碰到的不算。最小聲不算靜音和停頓：
+        skip 是要剪掉的 [(起, 迄), ...]，碰到的不算；frame_db 給每一格的增減，
+        就找調整之後的（大聲處被壓低過，最大聲可能換地方）。最小聲不算靜音和停頓：
         那 3 秒裡每一刻都要有聲音，不然每支標到的都是沒聲音的地方。
         """
         m = self.momentary
         now = self.integrated()
         if len(m) < SPAN or now is None:
             return [None, None]
-        if not hasattr(self, "_spans"):
-            c = np.concatenate([[0.0], np.cumsum(10 ** (np.maximum(m, -120) / 10))])
-            floor = np.lib.stride_tricks.sliding_window_view(m, SPAN).min(1)
-            self._spans = (c[SPAN:] - c[:-SPAN]) / SPAN, floor
-        power, floor = self._spans
+        # 有沒有聲音看原本的，才不會調小聲之後就找不到
+        floor = np.lib.stride_tricks.sliding_window_view(m, SPAN).min(1)
+        if frame_db is not None:
+            m = m + self._frame_db_at(frame_db)
+        c = np.concatenate([[0.0], np.cumsum(10 ** (np.maximum(m, -120) / 10))])
+        power = (c[SPAN:] - c[:-SPAN]) / SPAN
         keep = np.ones(len(power), bool)
         start, end = self.at[:len(power)] - 0.2, self.at[SPAN - 1:] + 0.2
         for a, b in skip:
@@ -783,6 +785,19 @@ class Job(object):
         self.todo = []
         self.parts = {}
         self.total = 0
+
+    def wave(self):
+        """
+        量到哪就給到哪的響度：(秒, 響度) 兩條對齊的陣列，照時間排；還沒量到的
+        地方沒有值。一點都還沒量到是 None。
+        """
+        if self.loud is not None:
+            return self.loud.at, self.loud.momentary
+        got = [g for _, g in sorted(self.parts.copy().items())]
+        if not got:
+            return None
+        return (np.concatenate([g[3] for g in got]),
+                np.concatenate([g[2] for g in got]))
 
     def wait(self, progress=None):
         """等整支量完（寫入的時候用）。不能調就丟 GainError。"""
@@ -964,12 +979,12 @@ class Meter(object):
 
     def _finish(self, j, t):
         got = [j.parts[i] for i in range(j.total)]
-        j.parts = {}
         t.set_gains([p for g in got for p in g[0]])
         loud = Loudness(np.concatenate([g[2] for g in got]),
                         np.concatenate([g[1] for g in got]), t.rate,
                         np.concatenate([g[3] for g in got]))
         self._done(j, t, loud)
+        j.parts = {}                        # 有了 loud 才清，畫面不會空一下
         if not j.cancelled:
             self._save(j)
 
