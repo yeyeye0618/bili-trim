@@ -149,6 +149,9 @@ def _fatal(text):
 
 def main_frozen():
     """exe 版：套件都封在裡面了，不用檢查也不用裝，直接開。"""
+    if sys.argv[1:2] == ["--wireguard"]:        # 用管理員權限再開一次自己來設定通道
+        import bili_wireguard
+        return bili_wireguard.main(sys.argv[2:])
     try:
         import bili_gui
         bili_gui.main()

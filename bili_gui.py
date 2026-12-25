@@ -53,6 +53,7 @@ import bili_media as MED
 import bili_guide as GUIDE
 import bili_mdns as MDNS
 import bili_tailnet as TAIL
+import bili_wireguard as WG
 import bili_qr as QR
 import bili_space as SPACE
 import bili_trim as TRIM
@@ -1344,7 +1345,8 @@ class App(object):
 
         # ---- 清單裡找不到才用：手動 ----
         dpg.add_spacer(height=px(6))
-        with dpg.collapsing_header(label="找不到手機？手動輸入", default_open=False):
+        with dpg.collapsing_header(label="找不到手機？手動輸入", tag="wifi_manual",
+                                   default_open=False):
             note("有些網路（學校、公司）會擋住搜尋，這時候照手機「無線偵錯」畫面上的填。")
             self.font(dpg.add_text("配對過"), "strong")
             with dpg.group(horizontal=True):
@@ -1367,30 +1369,87 @@ class App(object):
                 dpg.add_button(label="配對", tag="btn_wifi_pair", width=px(110),
                                callback=self.wifi_pair)
 
-        # ---- 遠端：手機從 Tailscale 的清單來，連線的按鈕在上面的清單裡 ----
+        # ---- 遠端：Tailscale 或 WireGuard 二選一，連線的按鈕都在上面的清單裡 ----
         with dpg.collapsing_header(label="不在同一個網路？用 VPN 連", tag="wifi_vpn",
                                    default_open=False):
-            self.font(dpg.add_text("", tag="ts_state", wrap=W), "strong")
-            with dpg.group(horizontal=True, horizontal_spacing=px(48)):
-                half = (W - px(48)) // 2
-                with dpg.group():
-                    self.font(dpg.add_text("電腦", tag="ts_pc"), "strong")
-                    self.font(dpg.add_text(GUIDE.TS_PC, wrap=half), "body")
-                    b = dpg.add_button(label="下載 Tailscale", tag="btn_ts_get",
-                                       width=px(160), show=False,
-                                       callback=lambda: self.open_url(TAIL.DOWNLOAD_URL))
-                    self.theme(b, "ghost")
-                with dpg.group():
-                    self.font(dpg.add_text("手機", tag="ts_phone"), "strong")
-                    self.font(dpg.add_text(GUIDE.TS_PHONE, wrap=half), "body")
-            self.font(dpg.add_text("連線"), "strong")
-            self.font(dpg.add_text(GUIDE.TS_USE, wrap=W), "body")
+            half = (W - px(48)) // 2
+            self.seg("vpn", ("Tailscale", "WireGuard"), "Tailscale", self._vpn_pick)
+            note("", tag="vpn_about")
+            with dpg.group(tag="vpn_wg", show=False):
+                self._build_wg(W, half)
+            with dpg.group(tag="vpn_ts"):
+                self.font(dpg.add_text("", tag="ts_state", wrap=W), "strong")
+                with dpg.group(horizontal=True, horizontal_spacing=px(48)):
+                    with dpg.group():
+                        self.font(dpg.add_text("電腦", tag="ts_pc"), "strong")
+                        self.font(dpg.add_text(GUIDE.TS_PC, wrap=half), "body")
+                        b = dpg.add_button(label="下載 Tailscale", tag="btn_ts_get",
+                                           width=px(160), show=False,
+                                           callback=lambda: self.open_url(TAIL.DOWNLOAD_URL))
+                        self.theme(b, "ghost")
+                    with dpg.group():
+                        self.font(dpg.add_text("手機", tag="ts_phone"), "strong")
+                        self.font(dpg.add_text(GUIDE.TS_PHONE, wrap=half), "body")
+                self.font(dpg.add_text("連線"), "strong")
+                self.font(dpg.add_text(GUIDE.TS_USE, wrap=W), "body")
             self.font(dpg.add_text("用其他 VPN"), "strong")
             self.font(dpg.add_text(GUIDE.VPN_OTHER, wrap=W), "body")
 
         dpg.add_spacer(height=px(4))
         dpg.add_separator()
         dpg.add_button(label="關閉", width=px(96), callback=self.hide_wifi_window)
+
+    def _build_wg(self, W, half):
+        """VPN 那段的 WireGuard：左邊電腦、右邊手機和它要掃的 QR 圖碼。"""
+        self.font(dpg.add_text("", tag="wg_state", wrap=W), "strong")
+        with dpg.group(horizontal=True, horizontal_spacing=px(48)):
+            with dpg.group():
+                dpg.add_spacer(width=half)      # 撐住欄寬，換狀態時右欄才不會左右跳
+                self.font(dpg.add_text("電腦", tag="wg_pc"), "strong")
+                self.font(dpg.add_text(GUIDE.WG_PC, wrap=half), "body")
+                b = dpg.add_button(label="下載 WireGuard", tag="btn_wg_get", width=px(160),
+                                   show=False,
+                                   callback=lambda: self.open_url(WG.DOWNLOAD_URL))
+                self.theme(b, "ghost")
+                b = dpg.add_button(label="建立設定", tag="btn_wg_new", width=px(160),
+                                   show=False, callback=self._wg_create)
+                self.theme(b, "ink")
+                b = dpg.add_button(label="打開通道", tag="btn_wg_start", width=px(160),
+                                   show=False, callback=self._wg_start)
+                self.theme(b, "ink")
+                with dpg.group(tag="wg_host_box", show=False):
+                    dpg.add_spacer(height=px(4))
+                    self.font(dpg.add_text("電腦的位址"), "strong")
+                    t = dpg.add_input_text(tag="wg_host", width=px(270),
+                                           callback=self._wg_set_host)
+                    self.font(t, "num")
+                    self.font(dpg.add_text("", tag="wg_host_note", wrap=half,
+                                           color=LOOK.INK_2), "small")
+                dpg.add_spacer(height=px(4))
+                b = dpg.add_button(label="移除設定", tag="btn_wg_del", show=False,
+                                   callback=lambda: self._wg_ask_remove(True))
+                self.theme(b, "flat")
+                with dpg.group(tag="wg_del_box", show=False):
+                    self.font(dpg.add_text("移除後，手機要重新掃描 QR 圖碼才能再連。",
+                                           wrap=half), "small")
+                    with dpg.group(horizontal=True):
+                        b = dpg.add_button(label="取消", tag="btn_wg_keep", width=px(80),
+                                           callback=lambda: self._wg_ask_remove(False))
+                        self.theme(b, "ghost")
+                        b = dpg.add_button(label="移除", tag="btn_wg_drop", width=px(80),
+                                           callback=self._wg_remove)
+                        self.theme(b, "ink")
+            with dpg.group():
+                dpg.add_spacer(width=half)
+                self.font(dpg.add_text("手機", tag="wg_phone"), "strong")
+                self.font(dpg.add_text(GUIDE.WG_PHONE, wrap=half), "body")
+                dpg.add_spacer(height=px(4))
+                dpg.add_drawlist(width=px(40), height=px(40), tag="wg_qr", show=False)
+                b = dpg.add_button(label="顯示 QR 圖碼", tag="btn_wg_qr", width=px(160),
+                                   show=False, callback=self._wg_show_qr)
+                self.theme(b, "ghost")
+        self.font(dpg.add_text("連線"), "strong")
+        self.font(dpg.add_text(GUIDE.WG_USE, wrap=W), "body")
 
     # ---- 手機廠牌：設定的步驟照廠牌寫 ----
 
@@ -1432,6 +1491,13 @@ class App(object):
         self._show_brand()
         dpg.set_value("wifi_howto", self._wifi_qr_open)     # 第一次用的人才先攤開
         self._ts_paint("", [])
+        self._wg_note, self._wg_qr_open, self._wg_ask = "", False, False
+        self._wg_unpaired = False           # 連過一次才知道手機認不認得這台電腦
+        self._wg_code = False               # 手機開的是配對碼視窗，不是掃 QR
+        self._wg_hunt = ""                  # 要替哪支 WireGuard 手機找配對服務
+        self._wg_paint("", [])
+        self._vpn_show(self.cfg.get("vpn_kind") or "Tailscale")
+        self._vpn_auto = not self.cfg.get("vpn_kind")
         qr = getattr(self, "_qr", None)
         if not qr or qr["done"]:
             self._qr_new()
@@ -1441,6 +1507,8 @@ class App(object):
         if not getattr(self, "_wifi_watch", False):
             self._wifi_watch = True
             threading.Thread(target=self._wifi_watcher, name="wifi-watch",
+                             daemon=True).start()
+            threading.Thread(target=self._wg_qr_watcher, name="wg-qr-watch",
                              daemon=True).start()
 
     def hide_wifi_window(self, *_):
@@ -1531,7 +1599,7 @@ class App(object):
         視窗關掉（_wifi_watch 變 False）就停。
         """
         t0, probed, extra = time.time(), False, []
-        ts_at, ts_state, remote = 0.0, "", []
+        self._vpn_at, remote = 0.0, []
         try:
             browser = MDNS.Browser()
         except OSError as e:
@@ -1551,10 +1619,13 @@ class App(object):
                 if mine and not self._wifi_busy and not qr["done"]:
                     self._qr_pair(mine[0], svcs)
                     continue
-                if time.time() - ts_at > 5:
-                    ts_state, remote = TAIL.status()
-                    ts_at = time.time()
-                    self.post(lambda s=ts_state, r=remote: self._ts_paint(s, r))
+                if time.time() - self._vpn_at > 5:
+                    self._vpn_at = time.time()
+                    ts, ts_phones = TAIL.status()
+                    wg, wg_phones = WG.status(lambda ip: DEV.ping_ms(ip, patient=True))
+                    remote = [dict(p, via="Tailscale") for p in ts_phones] + \
+                        [dict(p, via="WireGuard") for p in wg_phones]
+                    self.post(lambda a=(ts, ts_phones, wg, wg_phones): self._vpn_paint(*a))
                 # 用 Wi-Fi 連過、但沒在廣播的手機（有些網路擋廣播）：自己試埠號，只試一次
                 if not probed and time.time() - t0 > 3:
                     probed = True
@@ -1564,10 +1635,178 @@ class App(object):
                         if h not in seen and self._wifi_watch:
                             extra.append(self._probe_host(h))
                 phones = self._wifi_phones(svcs, devs, extra, qr["name"], remote)
+                self._wg_hunt = next((p["ip"] for p in phones if p["via"] == "WireGuard"
+                                      and p["remote"] == "on" and not p["serial"]
+                                      and (self._wg_unpaired or not p["paired"])), "")
                 self.post(lambda p=phones, n=time.time() - t0:
                           self._wifi_render(p, n))
         finally:
             browser.close()
+
+    # ---- 遠端：Tailscale／WireGuard ----
+
+    VPN_ABOUT = {
+        "Tailscale": "兩邊登入同一個帳號就能連。",
+        "WireGuard": "不用帳號，手機掃一次 QR 圖碼。手機要能直接連到這台電腦，"
+                     "例如電腦接網路線、手機在 Wi-Fi 分享器後面。",
+    }
+
+    def _vpn_pick(self, kind):
+        self._vpn_auto = False
+        self.cfg["vpn_kind"] = kind
+        save_config(self.cfg)
+        self._vpn_show(kind)
+
+    def _vpn_show(self, kind):
+        if not dpg.does_item_exist("vpn_about"):
+            return
+        self.set_seg("vpn", kind)
+        dpg.set_value("vpn_about", self.VPN_ABOUT[kind])
+        dpg.configure_item("vpn_ts", show=kind == "Tailscale")
+        dpg.configure_item("vpn_wg", show=kind == "WireGuard")
+
+    def _vpn_paint(self, ts, ts_phones, wg, wg_phones):
+        if getattr(self, "_vpn_auto", False):
+            # 沒選過：顯示已經在用的那個，都沒有就看裝了哪個
+            self._vpn_auto = False
+            if ts != "on" and (wg in ("on", "off") or (ts, wg) == ("missing", "new")):
+                self._vpn_show("WireGuard")
+        self._ts_paint(ts, ts_phones)
+        self._wg_paint(wg, wg_phones)
+
+    def _wg_paint(self, state=None, phones=None):
+        """WireGuard 那段：現在缺什麼、下一步做什麼。不給參數就照上次的狀態重畫。"""
+        if state is not None:
+            self._wg_state = (state, phones)
+        if not dpg.does_item_exist("wg_state"):
+            return
+        state, phones = self._wg_state
+        busy = getattr(self, "_wg_busy", "")
+        online = any(p["online"] for p in phones)
+        on = state == "on"
+        moved = on and not online and WG.address_changed()
+        text = busy or self._wg_note or {
+            "": "正在看 WireGuard 的狀態…",
+            "missing": "先在電腦上安裝 WireGuard。",
+            "new": "電腦還沒設定，按「建立設定」。",
+            "off": "電腦上的通道沒有打開。",
+        }.get(state) or ("都設定好了，在上面的清單按「連線」。" if online else
+                         "電腦的位址變了，手機要刪掉舊的通道，重新掃描。" if moved else
+                         "手機上的 WireGuard 沒有打開。" if phones else
+                         "電腦設定好了，換手機。")
+        dpg.set_value("wg_state", text)
+        dpg.set_value("wg_pc", "電腦（完成）" if on else "電腦")
+        dpg.set_value("wg_phone", "手機（完成）" if phones and not moved else "手機")
+        ask = self._wg_ask and state in ("on", "off")
+        for tag, show in (("btn_wg_get", state == "missing"),
+                          ("btn_wg_new", state == "new"),
+                          ("btn_wg_start", state == "off"),
+                          ("wg_host_box", on),
+                          ("btn_wg_del", state in ("on", "off") and not ask),
+                          ("wg_del_box", ask)):
+            dpg.configure_item(tag, show=show)
+        for tag in ("btn_wg_new", "btn_wg_start", "btn_wg_del", "btn_wg_drop",
+                    "btn_wg_keep"):
+            dpg.configure_item(tag, enabled=not busy)
+        # 圖裡有手機的私鑰：手機連上過就收起來，要換手機再按出來
+        want = on and not busy and (not phones or moved or self._wg_qr_open)
+        self._wg_draw(want)
+        dpg.configure_item("btn_wg_qr", show=on and not busy and not want)
+
+    def _wg_draw(self, show):
+        """要掃的 QR 圖碼和「電腦的位址」那一格。位址看不懂的時候不給掃。"""
+        phone = WG.load_phone() if show or self._wg_state[0] == "on" else {}
+        typing = dpg.is_item_focused("wg_host")
+        if not typing:
+            dpg.set_value("wg_host", phone.get("host") or "")
+            dpg.configure_item("wg_host", hint=WG.lan_ip())
+        bad = ""
+        try:
+            WG.parse_host(dpg.get_value("wg_host"))
+        except ValueError as e:
+            bad = str(e)
+        where = WG.endpoint(phone=phone) if phone else ""
+        if phone and not where and not bad:
+            bad = "電腦沒有連上網路。"
+        dpg.set_value("wg_host_note", bad or
+                      "手機連得到的 IP 或網址，不填就用這台的 IP。從外面連的話填對外 IP，"
+                      "再到分享器設定 UDP 轉到這台電腦的 %d 埠。" % WG.listen_port())
+        dpg.configure_item("wg_host_note", color=LOOK.INK if bad else LOOK.INK_2)
+        self.font("wg_host_note", "strong_s" if bad else "small")
+        text = WG.phone_config() if show and not bad else ""
+        if text and text != getattr(self, "_wg_drawn", ""):
+            self._draw_qr("wg_qr", QR.matrix(text), max(3, int(round(px(4)))))
+        self._wg_drawn = text
+        dpg.configure_item("wg_qr", show=bool(text))
+
+    def _wg_set_host(self, sender, value):
+        try:
+            host = WG.parse_host(value)
+        except ValueError:
+            self._wg_paint()
+            return
+        phone = WG.load_phone()
+        phone["host"] = host
+        WG.save_phone(phone)
+        self._wg_qr_open = True             # 位址換了就要重新掃
+        self._wg_paint()
+
+    def _wg_show_qr(self, *_):
+        self._wg_qr_open = True
+        self._wg_paint()
+
+    def _wg_ask_remove(self, ask):
+        self._wg_ask = ask
+        self._wg_paint()
+
+    def _wg_job(self, busy, fn, after=None):
+        """在背景跑一個要管理員權限的動作。結果寫在 WireGuard 那段的第一行。"""
+        if getattr(self, "_wg_busy", ""):
+            return
+        self._wg_busy, self._wg_note = busy, ""
+        self._wg_paint()
+
+        def body():
+            err = ""
+            try:
+                fn()
+            except WG.WgError as e:
+                err = str(e)
+            except Exception as e:
+                err = "出錯了：%s" % e
+            state = WG.status(lambda ip: None)
+
+            def done():
+                self._wg_busy, self._wg_note, self._wg_ask = "", err, False
+                self._vpn_at = 0.0          # 馬上重看一次，不用等 5 秒
+                if err:
+                    self.log("WireGuard：%s" % err)
+                elif after:
+                    after()
+                self._wg_paint(*state)
+            self.post(done)
+        threading.Thread(target=body, name="wireguard", daemon=True).start()
+
+    def _wg_create(self, *_):
+        self._wg_job("設定中… Windows 問權限時按「是」。", WG.create,
+                     lambda: self.log("WireGuard：建立通道 %s" % WG.NAME))
+
+    def _wg_start(self, *_):
+        self._wg_job("打開中… Windows 問權限時按「是」。", WG.start)
+
+    def _wg_remove(self, *_):
+        def after():
+            # 通道沒了，程式就不要再去試那個 IP
+            self.cfg["wifi_hosts"] = [h for h in (self.cfg.get("wifi_hosts") or [])
+                                      if h != WG.PHONE_IP]
+            if DEV.host_of(self.cfg.get("wifi_last") or "") == WG.PHONE_IP:
+                self.cfg["wifi_last"] = ""
+            self.cfg["wifi_guids"] = {
+                ip: g for ip, g in (self.cfg.get("wifi_guids") or {}).items()
+                if ip != WG.PHONE_IP}
+            save_config(self.cfg)
+            self.log("WireGuard：通道和設定都移除了")
+        self._wg_job("移除中… Windows 問權限時按「是」。", WG.remove, after)
 
     def _ts_paint(self, state, phones):
         """Wi-Fi 視窗的 Tailscale 那段：現在缺什麼、下一步做什麼。"""
@@ -1586,7 +1825,7 @@ class App(object):
         dpg.configure_item("btn_ts_get", show=state == "missing")
 
     def _wifi_phones(self, svcs, devs, extra, qr_name, remote=()):
-        """（背景執行緒）把服務、adb 連著的、自己試出來的、Tailscale 上的併成一支手機一筆。"""
+        """（背景執行緒）把服務、adb 連著的、自己試出來的、VPN 上的併成一支手機一筆。"""
         paired = DEV.paired_guids()
         names = self.cfg.get("wifi_names") or {}
         models = self.cfg.get("wifi_models") or {}
@@ -1603,7 +1842,7 @@ class App(object):
                                    "model": names.get(ip, "") or models.get(guid, ""),
                                    "connect": "", "pair": "", "serial": "",
                                    "paired": False, "away": False, "note": "",
-                                   "remote": ""}
+                                   "remote": "", "via": ""}
             return p
         for s in svcs:
             if s.instance == qr_name:
@@ -1627,9 +1866,11 @@ class App(object):
             if r["lan"] in near or (guid and guid in near_guids):
                 continue                    # 就在同一個網路上，直接連比較快
             p = phone(r["ip"], r["ip"])
-            p["remote"] = "on" if r["online"] else "off"
+            p["remote"], p["via"] = "on" if r["online"] else "off", r["via"]
             p["model"] = p["model"] or r["name"]
             p["paired"] = guid in paired
+            if self._wg_code and r["online"] and r["via"] == "WireGuard":
+                p["pair"] = r["ip"]         # 埠號等按了「配對」再找
         for d in devs:
             guid = d.serial.split("._adb-tls-", 1)[0]
             host = DEV.host_of(d.serial) if DEV._ADDR.match(d.serial) else ""
@@ -1758,11 +1999,13 @@ class App(object):
                     self.font(t, "body")
                     self._wifi_code_inputs.append(tag)
                 elif p["remote"] == "on":
-                    state = "Tailscale 遠端連線"
+                    state = p["via"] + " 遠端連線"
+                    if self._wg_unpaired and p["via"] == "WireGuard":
+                        state = "還沒配對，用手機掃下面的 QR 圖碼"
                     button("連線中…" if busy else "連線", 110, "ink",
                            self._wifi_connect_remote, (p["ip"], p["key"], p["paired"]))
                 elif p["remote"]:
-                    state = "在手機上打開 Tailscale"
+                    state = "在手機上打開 " + p["via"]
                 elif p["connect"] and p["paired"]:
                     state = "配對過"
                     button("連線中…" if busy else "連線", 110, "ink",
@@ -1899,17 +2142,23 @@ class App(object):
         self._qr = {"name": "bili-trim-" + "".join(rnd.choice(abc) for _ in range(6)),
                     "pw": "".join(rnd.choice("0123456789") for _ in range(6)),
                     "tried": [], "done": False}
+        self._wg_code = False
         self._qr_state("等手機掃描…")
         if not dpg.does_item_exist("wifi_qr"):
             return
         m = QR.matrix(QR.adb_pairing_text(self._qr["name"], self._qr["pw"]))
-        cell = self._qr_cell()
-        quiet = (self.QR_MODULES - len(m)) // 2
-        side = self.QR_MODULES * cell
-        dpg.delete_item("wifi_qr", children_only=True)
+        self._draw_qr("wifi_qr", m, self._qr_cell())
+
+    @staticmethod
+    def _draw_qr(tag, m, cell):
+        """把 QR 圖碼畫進 drawlist，四周各留 4 格白。"""
+        quiet = 4
+        side = (len(m) + 2 * quiet) * cell
+        dpg.configure_item(tag, width=side, height=side)
+        dpg.delete_item(tag, children_only=True)
         # 手機相機要黑白分明：底色用純白，不用稿紙色
         dpg.draw_rectangle((0, 0), (side, side), fill=(255, 255, 255, 255),
-                           color=(255, 255, 255, 255), parent="wifi_qr")
+                           color=(255, 255, 255, 255), parent=tag)
         for y, row in enumerate(m):
             x = 0
             while x < len(row):             # 同一列連著的黑格畫成一條，少畫很多個
@@ -1922,7 +2171,7 @@ class App(object):
                 x0, y0 = (quiet + x) * cell, (quiet + y) * cell
                 dpg.draw_rectangle((x0, y0), ((quiet + x2) * cell, y0 + cell),
                                    fill=LOOK.INK, color=LOOK.INK, thickness=0,
-                                   parent="wifi_qr")
+                                   parent=tag)
                 x = x2
 
     def _qr_state(self, text, kind="info"):
@@ -1967,20 +2216,7 @@ class App(object):
                 self.log("Wi-Fi：QR %s" % text)
                 self.post(lambda: self._qr_state(text, "bad"))
                 return
-            qr["done"] = True
-            self.log("Wi-Fi：用 QR 跟 %s 配對好了" % who)
-            self.post(lambda: self._qr_state("配對好了，連線中…", "ok"))
-            serial = self._wait_wireless(sv.ip)
-            if serial is None:
-                self.post(lambda: self._qr_state(
-                    "配對好了，在上面的清單按「連線」。", "ok"))
-                return
-            text, kind, after = self._wifi_connected(serial, sv.ip)
-
-            def finish():
-                self._qr = None             # 下次打開視窗再畫新的
-                after()
-            self.post(finish)
+            self._qr_paired(sv.ip, who)
         except (DEV.AdbError, ValueError) as e:
             qr["done"] = True
             self.post(lambda e=e: self._qr_state(str(e), "bad"))
@@ -1988,11 +2224,88 @@ class App(object):
             self._qr_busy = False
             self.post(self._wifi_paint)
 
+    def _qr_paired(self, host, who):
+        """（背景執行緒）QR 配對成功之後：連線，連上就關掉視窗重新掃描。"""
+        self._qr["done"] = True
+        self.log("Wi-Fi：用 QR 跟 %s 配對好了" % who)
+        self.post(lambda: self._qr_state("配對好了，連線中…", "ok"))
+        serial = self._wait_wireless(host)
+        if serial is None:
+            self.post(lambda: self._qr_state("配對好了，在上面的清單按「連線」。", "ok"))
+            return
+        text, kind, after = self._wifi_connected(serial, host)
+
+        def finish():
+            self._qr = None             # 下次打開視窗再畫新的
+            after()
+        self.post(finish)
+
+    def _wg_qr_watcher(self):
+        """
+        （背景執行緒）走 WireGuard 的手機掃了 QR：電腦收不到它的廣播，改成自己去找它
+        開的配對服務。只在 QR 畫著、清單上有一支還沒配對的 WireGuard 手機時才找。
+
+        密碼要不要加引號（見 DEV.pair_qr）平常看廣播的名稱，這裡看不到，兩種都試。
+        使用者開的也可能是配對碼視窗，QR 的密碼一定不對；所以同一個埠最多試兩次，
+        之後就不碰它，清單那一列改成填配對碼的格子（_wg_code）。
+        """
+        skip = set()
+        me = self._wg_watcher = threading.current_thread()     # 視窗關掉馬上又開：舊的讓位
+
+        def gone():
+            return not self._wifi_watch or self._wg_watcher is not me
+        while not gone():
+            host, qr = self._wg_hunt, self._qr
+            if not host or not self._wifi_qr_open or qr is None or qr["done"] \
+                    or self._wifi_locked():
+                time.sleep(0.5)
+                continue
+            ms = DEV.ping_ms(host, patient=True)
+            port = None if ms is None else DEV.find_pair_port(
+                host, DEV.scan_timeout(ms), lambda d, n: self._wifi_busy or gone(),
+                rounds=1, skip=skip)
+            if port is None or gone() or qr is not self._qr or self._wifi_locked():
+                time.sleep(1.0)
+                continue
+            tried = [q for p, q in qr["tried"] if p == port]
+            quoted = not qr["tried"][-1][1] if qr["tried"] else False
+            if len(tried) == 1:
+                quoted = not tried[0]
+            qr["tried"].append((port, quoted))
+            if len(tried) == 1:
+                skip.add(port)
+            self._qr_busy = True
+            self.post(lambda: self._qr_state("看到手機了，配對中…"))
+            try:
+                ok, why = DEV.pair_qr("%s:%d" % (host, port), qr["pw"], quoted)
+                if ok:
+                    self._wg_unpaired = self._wg_code = False
+                    self._qr_paired(host, host)
+                elif len(qr["tried"]) >= 6:
+                    qr["done"] = True
+                    self.log("Wi-Fi：QR 配對失敗：%s" % why)
+                    self.post(lambda: self._qr_state(
+                        "配對失敗。按「換一張」再掃一次。", "bad"))
+                else:
+                    if len(tried) == 1:
+                        self._wg_code = True
+                    self.post(lambda: self._qr_state("等手機掃描…"))
+            except (DEV.AdbError, ValueError) as e:
+                qr["done"] = True
+                self.post(lambda e=e: self._qr_state(str(e), "bad"))
+            finally:
+                self._qr_busy = False
+                self.post(self._wifi_paint)
+
     def _wait_wireless(self, host, tries=10):
         """
         （背景執行緒）剛配對好：等 adb 自己連上（它看到廣播就會連），等不到就自己
         照廣播的「連線」位址連。回傳序號，連不上回 None。
+        VPN 上沒有廣播可以等，直接試埠號。
         """
+        if DEV.vpn_of(host):
+            row = self._probe_host(host, self._wifi_tok)
+            return DEV.connect(row["addrs"][0]) if row["addrs"] else None
         for i in range(tries):
             for d in DEV.list_devices():
                 if d.wireless and (DEV.host_of(d.serial) == host
@@ -2025,13 +2338,13 @@ class App(object):
         tok 是使用者按的那次動作，取消了就不要再動進度條；背景自己試的不顯示進度。
         """
         row = {"host": host, "addrs": [], "note": ""}
-        far = TAIL.is_tailnet(host)
-        ms = DEV.ping_ms(host, patient=far or tok is not None)
+        far = DEV.vpn_of(host)
+        ms = DEV.ping_ms(host, patient=bool(far) or tok is not None)
         blind = ms is None and tok is not None and not far
         if blind:
             ms = 330.0          # 有些 VPN 擋 ping：使用者自己填的 IP 還是試試看埠號
         if ms is None:
-            row["note"] = "連不到手機，確認手機上的 Tailscale 開著。" if far else \
+            row["note"] = "連不到手機，確認手機上的 %s 開著。" % far if far else \
                 self.NOT_FOUND
             return row
 
@@ -2047,8 +2360,23 @@ class App(object):
                 self.NOT_LISTENING_FAR if far else self.NOT_LISTENING
         return row
 
+    def _find_pairing(self, host, tok):
+        """（背景執行緒）走 VPN 的手機：配對視窗的「IP:埠號」，找不到丟 AdbError。"""
+        def show(d, n):
+            if self._wifi_tok is tok:
+                self._wifi_prog(d, n, host)
+        ms = DEV.ping_ms(host, patient=True)
+        port = None if ms is None else DEV.find_pair_port(
+            host, DEV.scan_timeout(ms),
+            lambda d, n: self.post(lambda: show(d, n)))
+        if port is None:
+            raise DEV.AdbError(
+                "連不到手機，確認手機上的 %s 開著。" % DEV.vpn_of(host) if ms is None else
+                "找不到手機上的配對視窗。配對碼要一直顯示在手機上，不要關掉。")
+        return "%s:%d" % (host, port)
+
     def _wifi_connect_remote(self, sender, app_data, user_data):
-        """清單上 Tailscale 的手機：只知道 IP，先試出埠號再連。"""
+        """清單上走 VPN 的手機：只知道 IP，先試出埠號再連。"""
         host, key, paired = user_data
 
         def work():
@@ -2059,12 +2387,25 @@ class App(object):
             try:
                 serial = DEV.connect(row["addrs"][0])
             except DEV.AdbError as e:
+                # 埠剛剛才回應過無線偵錯的握手，網路是通的，連不上就是沒配對。不能看
+                # adb 怎麼說：實測沒配對的手機它只回 failed to connect，不提驗證
+                if WG.is_tunnel(host):
+                    self.log("Wi-Fi：%s" % e)
+                    return ("這支手機還沒配對。在手機點「使用 QR 圖碼配對裝置」，掃下面的圖。",
+                            "bad", self._wifi_ask_pair)
                 if paired:
                     raise
                 self.log("Wi-Fi：%s" % e)
                 raise DEV.AdbError("連線失敗。這支手機要先在同一個網路跟這台電腦配對一次。")
             return self._wifi_connected(serial, host)
         self._wifi_job("連線中…", work, key)
+
+    def _wifi_ask_pair(self):
+        """走 WireGuard 的手機還沒配對：把 QR 圖碼打開給它掃。"""
+        self._wg_unpaired = self._wifi_qr_open = True
+        if self._qr is None or self._qr["done"]:
+            self._qr_new()
+        self._wifi_paint()
 
     def _wifi_connect_to(self, sender, app_data, user_data):
         addr, key = user_data
@@ -2079,9 +2420,15 @@ class App(object):
         self._wifi_pair_with(dpg.get_value("wifi_pair_addr"), dpg.get_value("wifi_code"))
 
     def _wifi_pair_with(self, addr, code, key=None):
+        """addr 只有 IP（走 VPN 的手機）就自己找配對視窗的埠號。"""
         def work():
-            DEV.pair(addr, code)
-            host = DEV.host_of(DEV.parse_addr(addr))
+            DEV.parse_code(code)            # 配對碼填錯就不用花時間找埠號
+            where = addr
+            if DEV.vpn_of(addr.strip().rstrip(":：")):
+                where = self._find_pairing(addr.strip().rstrip(":："), self._wifi_tok)
+            DEV.pair(where, code)
+            host = DEV.host_of(DEV.parse_addr(where))
+            self._wg_unpaired = self._wg_code = False
             serial = self._wait_wireless(host, tries=8)
             if serial:
                 return self._wifi_connected(serial, host)
@@ -2165,7 +2512,7 @@ class App(object):
                 pass
         for host in hosts:
             # 最近連過的那支多等一下：走 VPN 時第一個封包可能比較慢
-            ms = DEV.ping_ms(host, patient=TAIL.is_tailnet(host) or host == hosts[0])
+            ms = DEV.ping_ms(host, patient=bool(DEV.vpn_of(host)) or host == hosts[0])
             if ms is None:
                 continue
             label = "找 %s 的無線偵錯埠號" % host

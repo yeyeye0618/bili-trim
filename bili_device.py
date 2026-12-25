@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import threading
@@ -27,6 +28,7 @@ from pathlib import Path
 
 import bili_env as ENV
 import bili_tailnet as TAIL
+import bili_wireguard as WG
 from bili_font import clean_text
 
 
@@ -498,6 +500,12 @@ def host_of(addr):
     return (addr or "").rsplit(":", 1)[0]
 
 
+def vpn_of(host):
+    """這個 IP 是走哪個 VPN 的手機："Tailscale"／"WireGuard"，不是就回空字串。"""
+    return "Tailscale" if TAIL.is_tailnet(host) else \
+        "WireGuard" if WG.is_tunnel(host) else ""
+
+
 def _run_any(args, timeout):
     """跑 adb，不管結束碼，回傳 (結束碼, stdout+stderr)。"""
     exe = adb_exe()
@@ -565,12 +573,18 @@ def _pair_raw(addr, password, timeout=30):
     return False, (out.splitlines()[-1] if out else "（沒有訊息）")
 
 
+def parse_code(text):
+    """使用者填的配對碼 -> 6 個數字；不對丟 ValueError。"""
+    code = re.sub(r"\D", "", text or "")
+    if len(code) != 6:
+        raise ValueError("配對碼是手機上顯示的 6 位數字")
+    return code
+
+
 def pair(addr, code, timeout=30):
     """用 6 位數配對碼配對。成功就安靜回來，失敗丟 AdbError（訊息講下一步怎麼做）。"""
     addr = parse_addr(addr)
-    code = re.sub(r"\D", "", code or "")
-    if len(code) != 6:
-        raise ValueError("配對碼是手機上顯示的 6 位數字")
+    code = parse_code(code)
     ok, why = _pair_raw(addr, code, timeout)
     if ok:
         return
@@ -820,18 +834,14 @@ def _cnxn_packet():
                        A_CNXN ^ 0xFFFFFFFF) + data
 
 
-def find_adb_ports(host, lo=PORT_LO, hi=PORT_HI, extra=(5555,), concurrency=3000,
-                   timeout=0.3, stop_at_first=True, progress=None):
+def _sweep(host, ports, ask, concurrency, timeout, stop_at_first, progress):
     """
-    回傳這台主機上有 adb 在聽的埠號 [(埠號, "STLS"/"AUTH"/"CNXN"), ...]。
-    progress(已試, 總數) 會被節流呼叫。在背景執行緒呼叫（會跑一陣子）。
+    同時連很多個埠。連上的交給 ask(reader, writer)，它回傳的東西不是 None 就算找到。
+    回傳 [(埠號, ask 回傳的東西), ...]。progress 回傳 True 就提早停。
     """
     import asyncio
-    ports = list(extra) + [p for p in range(lo, hi + 1) if p not in extra]
     total = len(ports)
     found, state = [], {"next": 0, "done": 0, "stop": False, "t": 0.0}
-    names = {A_STLS: "STLS", A_AUTH: "AUTH", A_CNXN: "CNXN"}
-    packet = _cnxn_packet()
 
     async def probe(port):
         try:
@@ -839,12 +849,9 @@ def find_adb_ports(host, lo=PORT_LO, hi=PORT_HI, extra=(5555,), concurrency=3000
         except Exception:
             return
         try:
-            w.write(packet)
-            await w.drain()
-            hdr = await asyncio.wait_for(r.readexactly(24), 2.0)
-            cmd = struct.unpack("<I", hdr[:4])[0]
-            if cmd in names:
-                found.append((port, names[cmd]))
+            got = await ask(r, w)
+            if got is not None:
+                found.append((port, got))
                 if stop_at_first:
                     state["stop"] = True
         except Exception:
@@ -864,7 +871,8 @@ def find_adb_ports(host, lo=PORT_LO, hi=PORT_HI, extra=(5555,), concurrency=3000
             now = time.time()
             if progress and now - state["t"] > 0.25:
                 state["t"] = now
-                progress(state["done"], total)
+                if progress(state["done"], total) is True:
+                    state["stop"] = True
 
     async def main():
         await asyncio.gather(*(worker() for _ in range(min(concurrency, total))))
@@ -873,6 +881,72 @@ def find_adb_ports(host, lo=PORT_LO, hi=PORT_HI, extra=(5555,), concurrency=3000
     if progress:
         progress(total, total)
     return sorted(found)
+
+
+def find_adb_ports(host, lo=PORT_LO, hi=PORT_HI, extra=(5555,), concurrency=3000,
+                   timeout=0.3, stop_at_first=True, progress=None):
+    """
+    回傳這台主機上有 adb 在聽的埠號 [(埠號, "STLS"/"AUTH"/"CNXN"), ...]。
+    progress(已試, 總數) 會被節流呼叫。在背景執行緒呼叫（會跑一陣子）。
+    """
+    import asyncio
+    names = {A_STLS: "STLS", A_AUTH: "AUTH", A_CNXN: "CNXN"}
+    packet = _cnxn_packet()
+
+    async def ask(r, w):
+        w.write(packet)
+        await w.drain()
+        hdr = await asyncio.wait_for(r.readexactly(24), 2.0)
+        return names.get(struct.unpack("<I", hdr[:4])[0])
+    ports = list(extra) + [p for p in range(lo, hi + 1) if p not in extra]
+    return _sweep(host, ports, ask, concurrency, timeout, stop_at_first, progress)
+
+
+def _is_pairing(host, port, timeout=4):
+    """
+    這個埠是不是配對服務：它一連上就談 TLS，憑證寫的是 O=Android、CN=Adb（見 adb 的
+    x509_generator.cpp）。只看憑證，不送配對碼。連線用的那個埠要先講 adb 的開頭
+    封包才談 TLS，不會被認成這個。
+    """
+    import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE     # 自簽的，每次開視窗都換一張；真假由配對碼把關
+    try:
+        with socket.create_connection((host, port), timeout) as raw:
+            with ctx.wrap_socket(raw) as s:
+                der = s.getpeercert(True) or b""
+    except (OSError, ValueError):       # ssl.SSLError 是 OSError
+        return False
+    return b"Android" in der and b"Adb" in der
+
+
+def find_pair_port(host, timeout=0.3, progress=None, rounds=2, skip=None):
+    """
+    手機的配對服務（配對碼視窗，或剛掃了 QR 圖碼）開在哪個埠，沒開回 None。在背景
+    執行緒呼叫。VPN 上收不到廣播，靠這個就不用請使用者抄埠號。
+    skip 是一個集合：問過、不是配對服務的埠記在裡面，下次不再問（有些 App 的埠連得上
+    卻不出聲，每問一次要等好幾秒）。
+    手機對失敗的配對連線有次數上限，每找到一次會用掉兩次，找到了就要馬上配對。
+    """
+    skip = set() if skip is None else skip
+    from concurrent.futures import ThreadPoolExecutor
+
+    async def ask(r, w):
+        return True
+    for n in range(rounds):                     # 第一輪可能掉封包，慢一點再找一次
+        ports = [p for p, _ in _sweep(host, list(range(PORT_LO, PORT_HI + 1)), ask,
+                                      3000, timeout * (n + 1), False, progress)]
+        skip &= set(ports)                      # 關掉了，之後再打開可能是別人
+        ports = [p for p in ports if p not in skip]
+        if ports:
+            with ThreadPoolExecutor(8) as pool:
+                hits = list(pool.map(lambda p: _is_pairing(host, p), ports))
+            skip.update(p for p, hit in zip(ports, hits) if not hit)
+            for port, hit in zip(ports, hits):
+                if hit:
+                    return port
+    return None
 
 
 def drop_stale(host=None):
@@ -1071,8 +1145,7 @@ class Device(object):
     def label(self):
         if self.wireless:
             host = host_of(self.serial) if _ADDR.match(self.serial) else ""
-            where = ("%s %s" % ("Tailscale" if TAIL.is_tailnet(host) else "Wi-Fi",
-                                host)).strip()
+            where = ("%s %s" % (vpn_of(host) or "Wi-Fi", host)).strip()
             return "%s（%s）" % (self.model, where) if self.model else where
         return "%s（%s）" % (self.serial, self.model) if self.model else self.serial
 

@@ -6,7 +6,7 @@ bili_tailnet.py — 手機跟電腦不在同一個網路時，從 Tailscale 知�
 同一個帳號底下有哪些裝置，問它的命令列就好，使用者不用抄 IP。只讀狀態，
 不登入、不改任何 Tailscale 的設定。
 
-別的 VPN（ZeroTier、WireGuard…）沒有這種清單，走「手動輸入」填 IP。
+WireGuard 走 bili_wireguard；別的 VPN（ZeroTier…）沒有這種清單，走「手動輸入」填 IP。
 """
 
 import ipaddress

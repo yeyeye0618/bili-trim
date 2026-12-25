@@ -88,7 +88,20 @@ TS_USE = _numbered(["第一次先讓手機和電腦連同一個 Wi-Fi，在上�
                     "在手機上打開 Tailscale，再打開「無線偵錯」",
                     "在上面的清單按「連線」"])
 
-# ZeroTier、WireGuard 這類：程式問不到裝置清單，IP 要自己填
+# WireGuard：設定由程式產生（bili_wireguard），手機掃 QR 圖碼。按鈕的名稱照
+# WireGuard Android 版的繁體中文介面（wireguard-android 的 values-zh-rTW）
+WG_PC = _numbered(["安裝 WireGuard",
+                   "按「建立設定」，Windows 問權限時按「是」"])
+WG_PHONE = _numbered(["在 Google Play 安裝 WireGuard",
+                      "按「＋」→「掃描 QR code」，掃下面的圖",
+                      "名稱隨便取，按「新建通道」",
+                      "打開通道的開關。手機問要不要建立 VPN 連線時，按同意"])
+WG_USE = _numbered(["手機連著 Wi-Fi（不能只用行動網路），打開「無線偵錯」",
+                    "在手機的 WireGuard 打開通道的開關",
+                    "第一次：在手機的「無線偵錯」點「使用 QR 圖碼配對裝置」，掃上面「配對新手機」的圖",
+                    "之後：在上面的清單按「連線」"])
+
+# ZeroTier 這類：程式問不到裝置清單，IP 要自己填
 VPN_OTHER = _numbered(["電腦和手機連上同一個 VPN，而且 VPN 允許裝置互相連線",
                        "跟上面一樣先配對過、手機連著 Wi-Fi、打開「無線偵錯」",
                        "在「找不到手機？手動輸入」的「配對過」填手機的 VPN IP，按「連線」"])

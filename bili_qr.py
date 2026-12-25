@@ -2,9 +2,9 @@
 """
 bili_qr.py — 最小的 QR 圖碼產生器，只用標準庫。
 
-只為了一件事：在視窗裡畫出「無線偵錯 → 使用 QR 圖碼配對裝置」要掃的那張圖
-（WIFI:T:ADB;S:<名稱>;P:<密碼>;; 大約 40 個字元）。所以只做位元組模式、
-錯誤更正等級 M、版本 1–6（最多 106 個位元組），不做版本資訊區塊（版本 7 起才有）。
+畫視窗裡要給手機掃的兩種圖：「無線偵錯 → 使用 QR 圖碼配對裝置」的
+WIFI:T:ADB;S:<名稱>;P:<密碼>;;（大約 40 個字元），和 WireGuard 的設定檔
+（大約 220 個字元）。所以只做位元組模式、錯誤更正等級 M、版本 1–13（最多 331 個位元組）。
 
 照 ISO/IEC 18004 的步驟寫，結構參考 Project Nayuki 的 qrcodegen（MIT）。
 
@@ -13,8 +13,12 @@ bili_qr.py — 最小的 QR 圖碼產生器，只用標準庫。
 
 # 版本 -> (總碼字數, 每塊的錯誤更正碼字數, 塊數)，等級 M
 _M = {1: (26, 10, 1), 2: (44, 16, 1), 3: (70, 26, 1),
-      4: (100, 18, 2), 5: (134, 24, 2), 6: (172, 16, 4)}
-_ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34]}
+      4: (100, 18, 2), 5: (134, 24, 2), 6: (172, 16, 4), 7: (196, 18, 4),
+      8: (242, 22, 4), 9: (292, 22, 5), 10: (346, 26, 5), 11: (404, 30, 5),
+      12: (466, 22, 8), 13: (532, 22, 9)}
+_ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+          7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+          11: [6, 30, 54], 12: [6, 32, 58], 13: [6, 34, 62]}
 _FORMAT_M = 0       # 格式資訊裡 M 的兩個位元
 
 
@@ -48,6 +52,11 @@ def _rs_remainder(data, divisor):
     return result
 
 
+def _count_bits(version):
+    """字數欄位的長度：位元組模式在版本 1–9 是 8 位元，10–26 是 16 位元。"""
+    return 8 if version < 10 else 16
+
+
 def _codewords(data, version):
     total, ec_len, blocks = _M[version]
     n_data = total - ec_len * blocks
@@ -56,7 +65,7 @@ def _codewords(data, version):
     def put(val, n):
         bits.extend((val >> i) & 1 for i in reversed(range(n)))
     put(0b0100, 4)                      # 位元組模式
-    put(len(data), 8)                   # 版本 1–9 的字數欄位是 8 位元
+    put(len(data), _count_bits(version))
     for b in data:
         put(b, 8)
     cap = n_data * 8
@@ -67,13 +76,17 @@ def _codewords(data, version):
     while len(out) < n_data:
         out.append(pad)
         pad ^= 0xEC ^ 0x11
-    per = n_data // blocks              # 版本 1–6 的 M 每塊一樣長
+    per, longer = divmod(n_data, blocks)    # 除不盡的時候，最後 longer 塊各多一個碼字
     div = _rs_divisor(ec_len)
-    dblocks = [out[i * per:(i + 1) * per] for i in range(blocks)]
+    dblocks, at = [], 0
+    for i in range(blocks):
+        size = per + (1 if i >= blocks - longer else 0)
+        dblocks.append(out[at:at + size])
+        at += size
     eblocks = [_rs_remainder(b, div) for b in dblocks]
     res = []
-    for i in range(per):
-        res.extend(b[i] for b in dblocks)
+    for i in range(per + 1):
+        res.extend(b[i] for b in dblocks if i < len(b))
     for i in range(ec_len):
         res.extend(b[i] for b in eblocks)
     return res
@@ -111,6 +124,19 @@ class _Grid(object):
                     for dx in range(-2, 3):
                         self.set_fn(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
         self.draw_format(0)             # 先佔位，選好遮罩再畫一次
+        if self.v >= 7:
+            self.draw_version()
+
+    def draw_version(self):
+        """版本資訊區塊（版本 7 起才有）：右上和左下各一份，3 x 6 格。"""
+        rem = self.v
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        bits = self.v << 12 | rem
+        for i in range(18):
+            a, b = self.n - 11 + i % 3, i // 3
+            self.set_fn(a, b, (bits >> i) & 1 != 0)
+            self.set_fn(b, a, (bits >> i) & 1 != 0)
 
     def draw_format(self, mask):
         data = _FORMAT_M << 3 | mask
@@ -198,7 +224,7 @@ def matrix(text):
     data = text.encode("utf-8") if isinstance(text, str) else bytes(text)
     for version in sorted(_M):
         total, ec_len, blocks = _M[version]
-        if 12 + len(data) * 8 <= (total - ec_len * blocks) * 8:
+        if 4 + _count_bits(version) + len(data) * 8 <= (total - ec_len * blocks) * 8:
             break
     else:
         raise ValueError("QR 內容太長（%d 位元組）" % len(data))

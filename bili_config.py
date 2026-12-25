@@ -85,6 +85,8 @@ DEFAULTS = {
     "wifi_guids": {},
     # 手機設定的步驟照哪個廠牌寫（使用者選的；USB 認得出廠牌時以認到的為準）
     "phone_brand": "",
+    # VPN 那段顯示哪一種（"Tailscale"／"WireGuard"）；空的就看這台裝了哪個
+    "vpn_kind": "",
 }
 
 
